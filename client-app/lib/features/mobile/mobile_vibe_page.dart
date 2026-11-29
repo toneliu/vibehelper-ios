@@ -167,6 +167,10 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           ref.read(settingsProvider).overlayMode == 'island') {
         unawaited(_syncActiveOverlay(forceShow: true));
       }
+    } else if (state == AppLifecycleState.detached) {
+      if (OverlayNotifier.isIOS) {
+        unawaited(OverlayNotifier.hideIsland());
+      }
     }
   }
 

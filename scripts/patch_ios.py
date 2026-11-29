@@ -160,6 +160,7 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
   // Background Live Activity sync state (keeps status updated after leaving the app)
   private var lifecycleRegistered: Bool = false
   private var isInBackground: Bool = false
+  private var isTerminating: Bool = false
   private var idleSinceBackgroundDate: Date?
   private var lastTitle: String = "VibeHelper"
   private var lastBody: String = ""
@@ -256,6 +257,20 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
         name: UIApplication.didBecomeActiveNotification,
         object: nil
       )
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(onWillTerminate),
+        name: UIApplication.willTerminateNotification,
+        object: nil
+      )
+      if #available(iOS 13.0, *) {
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(onSceneDidDisconnect(_:)),
+          name: UIScene.didDisconnectNotification,
+          object: nil
+        )
+      }
     }
 
     ch.setMethodCallHandler { [weak self] call, result in
@@ -365,6 +380,7 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func syncConfigAndUpdateIsland(args: [String: Any]?) {
+    guard !isTerminating else { return }
     if let hUrl = args?["healthUrl"] as? String, !hUrl.isEmpty {
       self.hostHealthUrl = hUrl
     }
@@ -436,6 +452,7 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   @objc private func onWillEnterForeground() {
+    isTerminating = false
     isInBackground = false
     idleSinceBackgroundDate = nil
     stopBackgroundPoller()
@@ -444,11 +461,47 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   @objc private func onDidBecomeActive() {
+    isTerminating = false
     isInBackground = false
     idleSinceBackgroundDate = nil
     stopBackgroundPoller()
     stopSilentKeepAlive()
     endBgTaskIfNeeded()
+  }
+
+  @objc private func onWillTerminate() {
+    terminateAndEndLiveActivitiesSync()
+  }
+
+  @objc private func onSceneDidDisconnect(_ notification: Notification) {
+    if #available(iOS 13.0, *), notification.object is UIWindowScene {
+      terminateAndEndLiveActivitiesSync()
+    }
+  }
+
+  func terminateAndEndLiveActivitiesSync() {
+    isTerminating = true
+    isInBackground = true
+    idleSinceBackgroundDate = nil
+    stopBackgroundPoller()
+    stopSilentKeepAlive()
+    endBgTaskIfNeeded()
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      currentActivityId = nil
+      let activities = Activity<VibeIslandAttributes>.activities
+      if !activities.isEmpty {
+        let sema = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+          for activity in activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+          }
+          sema.signal()
+        }
+        _ = sema.wait(timeout: .now() + 2.5)
+      }
+    }
+    #endif
   }
 
   private func endBgTaskIfNeeded() {
@@ -519,7 +572,7 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func pollHostHealthOnce() {
-    guard isInBackground, !hostHealthUrl.isEmpty, !pollInFlight,
+    guard !isTerminating, isInBackground, !hostHealthUrl.isEmpty, !pollInFlight,
           let url = URL(string: hostHealthUrl) else {
       return
     }
@@ -633,7 +686,7 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
     showActions: Bool,
     petType: String
   ) {
-    guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+    guard !isTerminating, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
     animFrame = (animFrame + 1) % 16
 
     let state = VibeIslandAttributes.ContentState(
@@ -767,6 +820,18 @@ if app_delegate.exists():
             count=1,
         )
     if "final class VibeOverlayBridge" not in swift:
+        if "applicationWillTerminate" not in swift:
+            swift = re.sub(
+                r"\}\s*$",
+                (
+                    "\n  override func applicationWillTerminate(_ application: UIApplication) {\n"
+                    "    VibeOverlayBridge.shared.terminateAndEndLiveActivitiesSync()\n"
+                    "    super.applicationWillTerminate(application)\n"
+                    "  }\n}\n"
+                ),
+                swift,
+                count=1,
+            )
         swift = swift.rstrip() + "\n" + SWIFT_BRIDGE
     app_delegate.write_text(swift, encoding="utf-8")
     print("Patched ios/Runner/AppDelegate.swift with VibeOverlayBridge + ActivityKit")
