@@ -548,13 +548,16 @@ final class VibeOverlayBridge: NSObject, UNUserNotificationCenterDelegate {
   }
 
   private func stopSilentKeepAlive() {
+    let wasActive = (audioEngine != nil || playerNode != nil)
     playerNode?.stop()
     audioEngine?.stop()
     audioEngine?.reset()
     playerNode = nil
     audioEngine = nil
     silentBuffer = nil
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    if wasActive {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
   }
 
   private func startBackgroundPoller() {

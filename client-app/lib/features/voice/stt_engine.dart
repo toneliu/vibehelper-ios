@@ -52,8 +52,10 @@ class NativeSttEngine {
       return;
     }
 
+    final resolvedLocale = await _resolveLocaleId(localeId);
+
     await _speech.listen(
-      localeId: localeId,
+      localeId: resolvedLocale,
       onResult: (SpeechRecognitionResult result) {
         _latestWords = result.recognizedWords.trim();
         if (_latestWords.isEmpty) return;
@@ -69,6 +71,50 @@ class NativeSttEngine {
         cancelOnError: false,
       ),
     );
+  }
+
+  Future<String> _resolveLocaleId(String requested) async {
+    final trimmed = requested.trim();
+    if (trimmed.isEmpty) return trimmed;
+    try {
+      final locales = await _speech.locales();
+      if (locales.isEmpty) return trimmed;
+
+      String norm(String id) => id.trim().toLowerCase().replaceAll('_', '-');
+      final targetNorm = norm(trimmed);
+
+      // 1. Exact match ignoring case and '_' vs '-' separators (e.g. zh_CN -> zh-CN)
+      for (final loc in locales) {
+        if (norm(loc.localeId) == targetNorm) {
+          return loc.localeId;
+        }
+      }
+
+      // 2. Simplified Chinese preference on iOS/Apple platforms (e.g. zh-Hans-CN)
+      if (targetNorm == 'zh-cn' || targetNorm == 'zh-hans') {
+        for (final cand in const ['zh-hans-cn', 'zh-hans', 'zh-cn']) {
+          for (final loc in locales) {
+            if (norm(loc.localeId) == cand) {
+              return loc.localeId;
+            }
+          }
+        }
+      }
+
+      // 3. Language prefix fallback (e.g. zh, en)
+      final langPrefix = targetNorm.split('-').first;
+      if (langPrefix.isNotEmpty) {
+        for (final loc in locales) {
+          final locNorm = norm(loc.localeId);
+          if (locNorm == langPrefix || locNorm.startsWith('$langPrefix-')) {
+            return loc.localeId;
+          }
+        }
+      }
+    } catch (_) {
+      // Keep original localeId if OS locale listing is unavailable
+    }
+    return trimmed;
   }
 
   Future<String?> stopListening() async {

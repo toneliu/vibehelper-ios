@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:record/record.dart';
@@ -392,17 +394,34 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
       final devName =
           ack is AudioBridgeStateMessage ? ack.virtualDevice : null;
 
-      // 2. Stream raw s16le PCM frames straight over the already-connected WebSocket
-      final pcmStream = await _pcmRecorder.startStream(
-        const RecordConfig(
-          encoder: AudioEncoder.pcm16bits,
-          sampleRate: 16000,
-          numChannels: 1,
-          echoCancel: true,
-          noiseSuppress: true,
-          autoGain: true,
-        ),
-      );
+      // 2. Stream raw s16le PCM frames straight over the already-connected WebSocket.
+      // On iOS, keep echoCancel/noiseSuppress/autoGain disabled to avoid VoiceProcessingIO
+      // narrow-band distortion & sample-rate mismatch; virtual mic only captures local speech.
+      final bool isIos = !kIsWeb && Platform.isIOS;
+      final RecordConfig recConfig = isIos
+          ? const RecordConfig(
+              encoder: AudioEncoder.pcm16bits,
+              sampleRate: 16000,
+              numChannels: 1,
+              echoCancel: false,
+              noiseSuppress: false,
+              autoGain: false,
+              iosConfig: IosRecordConfig(
+                categoryOptions: [
+                  IosAudioCategoryOption.defaultToSpeaker,
+                  IosAudioCategoryOption.allowBluetooth,
+                ],
+              ),
+            )
+          : const RecordConfig(
+              encoder: AudioEncoder.pcm16bits,
+              sampleRate: 16000,
+              numChannels: 1,
+              echoCancel: true,
+              noiseSuppress: true,
+              autoGain: true,
+            );
+      final pcmStream = await _pcmRecorder.startStream(recConfig);
 
       if (_pendingAudioStop || !_client.snapshot.isConnected) {
         _pendingAudioStop = false;

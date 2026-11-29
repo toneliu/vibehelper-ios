@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_build_info.dart';
 import '../../core/app_settings.dart';
+import '../../core/pinned_http_client.dart';
 
 /// Computes standard 256-bit SHA-2 digest hex dynamically without static constant tables.
 String computeSha256Hex(List<int> input) {
@@ -383,11 +384,15 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       clearStatus: !silent,
     );
 
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final targetPlatform = overridePlatform ?? _currentPlatform;
+    final client = createPinnedHttpClient(
+      pinnedCertSha256: activeHost.tlsCertSha256,
+      connectionTimeout: const Duration(seconds: 5),
+    );
     try {
       final uri = Uri.parse('$baseUrl/api/updates/check').replace(
         queryParameters: {
-          'platform': overridePlatform ?? _currentPlatform,
+          'platform': targetPlatform,
           'version': state.clientVersion,
           'build': '${state.clientBuild}',
           'native_version': '${AppBuildInfo.nativeVersion}',
@@ -398,6 +403,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         },
       );
       final req = await client.getUrl(uri);
+      applyAuthHeaders(req, token);
       final resp = await req.close().timeout(const Duration(seconds: 6));
       final bodyStr = await utf8.decoder.bind(resp).join();
       if (!mounted) return null;
@@ -412,7 +418,18 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         return null;
       }
 
-      final decision = UpdateDecisionInfo.fromJson(decoded);
+      var decision = UpdateDecisionInfo.fromJson(decoded);
+      if (!kIsWeb &&
+          Platform.isIOS &&
+          targetPlatform == 'ios' &&
+          decision.action == 'none') {
+        final fallbackDecision = await _checkRemoteIosReleaseFallback(decision);
+        if (fallbackDecision != null) {
+          decision = fallbackDecision;
+        }
+        if (!mounted) return decision;
+      }
+
       if (decision.isHotUpdate) {
         await _fetchAndApplyHotBundle(
           client: client,
@@ -443,6 +460,174 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     }
   }
 
+  Future<Map<String, dynamic>?> _fetchHttpsJson(
+    HttpClient client,
+    Uri uri,
+  ) async {
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, 'VibeHelper-Client');
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
+      }
+      final body = await utf8.decoder.bind(resp).join();
+      final decoded = jsonDecode(body);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Direct HTTPS fallback against GitHub Releases when Host returned `action == 'none'`.
+  Future<UpdateDecisionInfo?> _checkRemoteIosReleaseFallback(
+    UpdateDecisionInfo hostDecision,
+  ) async {
+    final srcUrl = hostDecision.altstoreSourceUrl.trim();
+    if (!srcUrl.toLowerCase().startsWith('https://')) return null;
+    final srcUri = Uri.tryParse(srcUrl);
+    if (srcUri == null ||
+        srcUri.path.endsWith('/api/updates/altstore.json')) {
+      return null;
+    }
+
+    final remoteClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 4);
+    try {
+      String remoteVer = '';
+      int remoteBuild = 0;
+      int remoteNativeVer = 0;
+      String remoteNativeFp = '';
+      String remoteBuildId = '';
+      String remoteSha256 = '';
+      int remoteSize = 0;
+      String remoteChangelog = '';
+      String remoteDlUrl = '';
+
+      if (srcUri.path.toLowerCase().endsWith('/altstore-source.json')) {
+        final segs = List<String>.from(srcUri.pathSegments);
+        if (segs.isNotEmpty) {
+          segs[segs.length - 1] = 'manifest.json';
+          final manifestUri = Uri(
+            scheme: srcUri.scheme,
+            host: srcUri.host,
+            port: srcUri.hasPort ? srcUri.port : null,
+            pathSegments: segs,
+          );
+          final rawManifest = await _fetchHttpsJson(remoteClient, manifestUri);
+          if (rawManifest != null) {
+            final pkgs = rawManifest['packages'];
+            final iosPkg = (pkgs is Map<String, dynamic> &&
+                    pkgs['ios'] is Map<String, dynamic>)
+                ? pkgs['ios'] as Map<String, dynamic>
+                : const <String, dynamic>{};
+            remoteVer = ((iosPkg['version'] ?? rawManifest['version']) as String?)
+                    ?.trim() ??
+                '';
+            remoteBuild = ((iosPkg['build_number'] ?? rawManifest['build_number'])
+                        as num?)
+                    ?.toInt() ??
+                0;
+            remoteNativeVer =
+                ((iosPkg['native_version'] ?? rawManifest['native_version'])
+                            as num?)
+                        ?.toInt() ??
+                    0;
+            remoteNativeFp = ((iosPkg['native_fingerprint'] ??
+                            rawManifest['native_fingerprint']) as String?)
+                        ?.trim() ??
+                    '';
+            remoteBuildId = ((iosPkg['build_id'] ?? rawManifest['build_id'])
+                        as String?)
+                    ?.trim() ??
+                '';
+            remoteSha256 = (iosPkg['sha256'] as String?)?.trim() ?? '';
+            remoteSize = (iosPkg['size_bytes'] as num?)?.toInt() ?? 0;
+            remoteChangelog = (iosPkg['changelog'] as String?)?.trim() ?? '';
+            final ipaSegs = List<String>.from(srcUri.pathSegments);
+            ipaSegs[ipaSegs.length - 1] = 'vibehelper-client-ios.ipa';
+            remoteDlUrl = Uri(
+              scheme: srcUri.scheme,
+              host: srcUri.host,
+              port: srcUri.hasPort ? srcUri.port : null,
+              pathSegments: ipaSegs,
+            ).toString();
+          }
+        }
+      }
+
+      if (remoteBuild <= 0 && remoteVer.isEmpty) {
+        final rawAlt = await _fetchHttpsJson(remoteClient, srcUri);
+        final apps = rawAlt?['apps'];
+        if (apps is List && apps.isNotEmpty && apps.first is Map) {
+          final app0 = apps.first as Map;
+          final versions = app0['versions'];
+          if (versions is List && versions.isNotEmpty && versions.first is Map) {
+            final v0 = versions.first as Map;
+            remoteVer = (v0['version'] as String?)?.trim() ?? '';
+            final bv = v0['buildVersion'];
+            remoteBuild = bv is num ? bv.toInt() : (int.tryParse('$bv') ?? 0);
+            remoteSize = (v0['size'] as num?)?.toInt() ?? 0;
+            remoteChangelog =
+                (v0['localizedDescription'] as String?)?.trim() ?? '';
+            remoteDlUrl = (v0['downloadURL'] as String?)?.trim() ?? '';
+          }
+        }
+      }
+
+      if (remoteBuild <= 0 && remoteVer.isEmpty) return null;
+      if (state.clientBuild > 0 &&
+          remoteBuild > 0 &&
+          remoteBuild < state.clientBuild) {
+        return null;
+      }
+
+      final nativeChanged = (remoteNativeVer > AppBuildInfo.nativeVersion) ||
+          (remoteNativeFp.isNotEmpty &&
+              AppBuildInfo.nativeFingerprint.isNotEmpty &&
+              remoteNativeFp != AppBuildInfo.nativeFingerprint);
+      final buildNewer =
+          (remoteBuild > 0 && remoteBuild > state.clientBuild) ||
+              (remoteBuild == state.clientBuild &&
+                  remoteBuildId.isNotEmpty &&
+                  AppBuildInfo.buildId.isNotEmpty &&
+                  AppBuildInfo.buildId != 'local' &&
+                  AppBuildInfo.buildId != 'dev' &&
+                  remoteBuildId != AppBuildInfo.buildId);
+      if (!nativeChanged && !buildNewer) return null;
+
+      return UpdateDecisionInfo(
+        action: 'reinstall',
+        reason: nativeChanged ? 'native_changed' : 'binary_updated',
+        reasonText: nativeChanged
+            ? '检测到原生代码/灵动岛/权限变更，系统判定需要下载并重新安装客户端'
+            : '检测到 GitHub 新版 iOS 安装包（$remoteVer+$remoteBuild），可通过 AltStore 更新',
+        installMethod: 'altstore',
+        latestVersion: remoteVer.isNotEmpty ? remoteVer : hostDecision.latestVersion,
+        latestBuild: remoteBuild > 0 ? remoteBuild : hostDecision.latestBuild,
+        nativeVersion: remoteNativeVer > 0
+            ? remoteNativeVer
+            : hostDecision.nativeVersion,
+        packageAvailable: true,
+        downloadUrl: remoteDlUrl.isNotEmpty ? remoteDlUrl : hostDecision.downloadUrl,
+        sha256: remoteSha256,
+        sizeBytes: remoteSize,
+        altstoreSourceUrl: hostDecision.altstoreSourceUrl,
+        altstoreDeepLink: hostDecision.altstoreDeepLink,
+        hotVersion: hostDecision.hotVersion,
+        hotBundleUrl: hostDecision.hotBundleUrl,
+        hotSha256: hostDecision.hotSha256,
+        changelog: remoteChangelog.isNotEmpty
+            ? remoteChangelog
+            : hostDecision.changelog,
+      );
+    } finally {
+      remoteClient.close(force: true);
+    }
+  }
+
   Future<void> _fetchAndApplyHotBundle({
     required HttpClient client,
     required String baseUrl,
@@ -455,6 +640,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
             queryParameters: token.isNotEmpty ? {'token': token} : null,
           );
     final req = await client.getUrl(hotUri);
+    applyAuthHeaders(req, token);
     final resp = await req.close().timeout(const Duration(seconds: 6));
     final bodyStr = await utf8.decoder.bind(resp).join();
     if (!mounted) return;
@@ -515,8 +701,12 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       clearError: true,
     );
 
-    HttpClient client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 8);
+    final activeHost = _ref.read(settingsProvider).activeHost;
+    final token = activeHost.token.trim();
+    HttpClient client = createPinnedHttpClient(
+      pinnedCertSha256: activeHost.tlsCertSha256,
+      connectionTimeout: const Duration(seconds: 8),
+    );
     try {
       final canInstall =
           await _channel.invokeMethod<bool>('canInstallPackages') ?? true;
@@ -571,6 +761,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         try {
           final uri = Uri.parse(decision.downloadUrl);
           final req = await client.getUrl(uri);
+          applyAuthHeaders(req, token);
           final int rangeEnd = total > 0
               ? math.min(received + chunkBytes - 1, total - 1)
               : (received + chunkBytes - 1);
@@ -663,8 +854,10 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
             rethrow;
           }
           client.close(force: true);
-          client = HttpClient()
-            ..connectionTimeout = const Duration(seconds: 8);
+          client = createPinnedHttpClient(
+            pinnedCertSha256: activeHost.tlsCertSha256,
+            connectionTimeout: const Duration(seconds: 8),
+          );
           state = state.copyWith(
             downloadProgress:
                 total > 0 ? (received / total).clamp(0.0, 1.0) : null,
