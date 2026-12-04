@@ -478,6 +478,76 @@ class WindowContentController extends StateNotifier<WindowContentState> {
     unawaited(fetchContent());
   }
 
+  void removeDeletedSession(String sessionId) {
+    if (sessionId.isEmpty) return;
+    unawaited(_cacheStore.remove(_activeHostId, sessionId));
+    final cur = state.content;
+    final wasActive = state.selectedSessionId == sessionId ||
+        cur?.activeSessionId == sessionId;
+    final filteredSessions = cur == null
+        ? const <AgentSessionItem>[]
+        : cur.sessions.where((s) => s.id != sessionId).toList();
+    if (wasActive) {
+      final cleared = cur == null
+          ? null
+          : WindowContentMessage(
+              targetWindowId: cur.targetWindowId,
+              windowTitle: cur.windowTitle,
+              app: cur.app,
+              methodUsed: cur.methodUsed,
+              agentName: cur.agentName,
+              activeSessionId: null,
+              activeModel: cur.activeModel,
+              availableModels: cur.availableModels,
+              agentStatus: 'idle',
+              sessions: filteredSessions,
+              dialogBlocks: const [],
+              fullText: '',
+            );
+      state = state.copyWith(
+        clearSelectedSession: true,
+        awaitingNewSession: false,
+        clearPreviousSessionId: true,
+        content: cleared,
+        clearError: true,
+      );
+      unawaited(fetchContent(resetSession: true, forceFull: true));
+    } else {
+      if (cur != null) {
+        final updated = WindowContentMessage(
+          targetWindowId: cur.targetWindowId,
+          windowTitle: cur.windowTitle,
+          app: cur.app,
+          methodUsed: cur.methodUsed,
+          agentName: cur.agentName,
+          activeSessionId: cur.activeSessionId,
+          activeModel: cur.activeModel,
+          availableModels: cur.availableModels,
+          agentStatus: cur.agentStatus,
+          pendingApprovalText: cur.pendingApprovalText,
+          pendingQuestions: cur.pendingQuestions,
+          queuedMessages: cur.queuedMessages,
+          actionButtons: cur.actionButtons,
+          sessions: filteredSessions,
+          inputBoxes: cur.inputBoxes,
+          dialogBlocks: cur.dialogBlocks,
+          fullText: cur.fullText,
+          isDelta: cur.isDelta,
+          deltaFromIndex: cur.deltaFromIndex,
+          totalBlockCount: cur.totalBlockCount,
+          syncPrefixHash: cur.syncPrefixHash,
+          syncLastHash: cur.syncLastHash,
+          elapsedMs: cur.elapsedMs,
+          note: cur.note,
+          requestId: cur.requestId,
+          timestamp: cur.timestamp,
+        );
+        state = state.copyWith(content: updated, clearError: true);
+      }
+      unawaited(fetchContent(forceFull: true));
+    }
+  }
+
   void setAutoRefresh(bool enabled) {
     _pollTimer?.cancel();
     _pollTimer = null;

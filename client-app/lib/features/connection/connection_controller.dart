@@ -1297,6 +1297,35 @@ class HostActionController {
     }
   }
 
+  Future<(bool ok, String message)> deleteSession({
+    required String sessionId,
+  }) async {
+    final settings = _ref.read(settingsProvider);
+    final uri = _buildHostHttpUri(settings.wsUrl, '/api/sessions/delete');
+    if (uri == null) return (false, 'Host 地址无效');
+    final httpClient = _createHostClient(timeout: const Duration(seconds: 5));
+    try {
+      final req = await httpClient.postUrl(uri);
+      applyAuthHeaders(req, settings.token);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({'session_id': sessionId}));
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final body = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) {
+        final ok = resp.statusCode == 200 && decoded['ok'] == true;
+        final msg = (decoded['message'] as String?) ??
+            (ok ? '已删除对话' : '删除对话失败');
+        return (ok, msg);
+      }
+      return (false, '返回格式异常');
+    } catch (e) {
+      return (false, '删除对话失败: $e');
+    } finally {
+      httpClient.close(force: true);
+    }
+  }
+
   Future<(bool ok, String message)> openProjectInIde({
     required String projectId,
     String ideId = 'antigravity',

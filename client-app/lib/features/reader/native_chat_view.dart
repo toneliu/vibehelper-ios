@@ -36,6 +36,127 @@ String _shortModelName(String raw) {
       .replaceAll(' (Thinking)', '·Think');
 }
 
+/// Prompts the user to confirm and permanently delete (or hide) a host session.
+Future<bool> confirmAndDeleteSession(
+  BuildContext context,
+  WidgetRef ref, {
+  required AgentSessionItem session,
+  String? activeSessionId,
+}) async {
+  final p = VibeTheme.paletteOf(context);
+  final isActive =
+      activeSessionId != null && activeSessionId == session.id;
+  final isCodex = session.agent.toLowerCase() == 'codex';
+  bool deleting = false;
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogCtx) => StatefulBuilder(
+      builder: (dialogCtx, setDialogState) => AlertDialog(
+        backgroundColor: p.panel,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: Row(
+          children: [
+            Icon(Icons.delete_outline_rounded, color: p.danger, size: 22),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '删除对话',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: p.text,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '[${_agentDisplayName(session.agent)}] ${session.title}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: p.text,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              isCodex
+                  ? '该 Codex 会话记录存储在本地数据库中，确认后将从对话列表移除并隐藏。'
+                  : '确认从宿主机磁盘永久删除该对话记录吗？删除后无法恢复。',
+              style: TextStyle(fontSize: 12.5, color: p.muted, height: 1.4),
+            ),
+            if (isActive) ...[
+              const SizedBox(height: 8),
+              Text(
+                '当前正在查看此对话，删除后将自动切换回最新可用对话。',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: p.accent,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: deleting ? null : () => Navigator.of(dialogCtx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: p.danger,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: deleting
+                ? null
+                : () async {
+                    setDialogState(() => deleting = true);
+                    final (ok, msg) = await ref
+                        .read(hostActionProvider)
+                        .deleteSession(sessionId: session.id);
+                    if (!dialogCtx.mounted) return;
+                    if (ok) {
+                      HapticFeedback.mediumImpact();
+                      ref
+                          .read(windowContentProvider.notifier)
+                          .removeDeletedSession(session.id);
+                    }
+                    Navigator.of(dialogCtx).pop(ok);
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(msg),
+                          duration: const Duration(milliseconds: 1800),
+                        ),
+                      );
+                    }
+                  },
+            child: deleting
+                ? const SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Text('删除'),
+          ),
+        ],
+      ),
+    ),
+  );
+  return confirmed == true;
+}
+
 /// Opens the Agent session history sheet; tapping a session syncs mobile AND
 /// dispatches `vh:switch_session` to the Host IDE.
 void openSessionPickerSheet(
@@ -46,6 +167,8 @@ void openSessionPickerSheet(
 ) {
   final ctrl = ref.read(windowContentProvider.notifier);
   final p = VibeTheme.paletteOf(context);
+  final currentSessions = List<AgentSessionItem>.of(sessions);
+  String? currentActiveId = activeId;
   String? selectedProjectId;
   List<ProjectItem> fetchedProjects = const [];
   String defaultRootDir = '';
@@ -74,10 +197,10 @@ void openSessionPickerSheet(
         }
 
         final mergedProjects =
-            mergeProjectsWithSessions(fetchedProjects, sessions);
+            mergeProjectsWithSessions(fetchedProjects, currentSessions);
         final unassignedCount =
-            sessions.where((s) => s.projectId.isEmpty).length;
-        final filtered = sessions.where((s) {
+            currentSessions.where((s) => s.projectId.isEmpty).length;
+        final filtered = currentSessions.where((s) {
           if (selectedProjectId == null) return true;
           if (selectedProjectId == '__unassigned__') return s.projectId.isEmpty;
           return s.projectId == selectedProjectId;
@@ -168,7 +291,7 @@ void openSessionPickerSheet(
                           padding: const EdgeInsets.symmetric(vertical: 28),
                           child: Center(
                             child: Text(
-                              sessions.isEmpty
+                              currentSessions.isEmpty
                                   ? '暂无历史会话，请先连接 Host 并选择 AI IDE 窗口'
                                   : '当前项目下暂无历史会话',
                               style: TextStyle(color: p.muted, fontSize: 13),
@@ -182,7 +305,7 @@ void openSessionPickerSheet(
                               const SizedBox(height: 8),
                           itemBuilder: (_, idx) {
                             final s = filtered[idx];
-                            final selected = s.id == activeId;
+                            final selected = s.id == currentActiveId;
                             return InkWell(
                               borderRadius: BorderRadius.circular(13),
                               onTap: () {
@@ -327,6 +450,38 @@ void openSessionPickerSheet(
                                       constraints: const BoxConstraints(
                                           minWidth: 28, minHeight: 28),
                                     ),
+                                    if (!s.id.startsWith('cdp:'))
+                                      IconButton(
+                                        tooltip: '删除对话',
+                                        onPressed: () => unawaited(
+                                          confirmAndDeleteSession(
+                                            ctx,
+                                            ref,
+                                            session: s,
+                                            activeSessionId: currentActiveId,
+                                          ).then((deleted) {
+                                            if (!deleted || !ctx.mounted) {
+                                              return;
+                                            }
+                                            setSheetState(() {
+                                              currentSessions.removeWhere(
+                                                  (item) => item.id == s.id);
+                                              if (currentActiveId == s.id) {
+                                                currentActiveId = null;
+                                              }
+                                            });
+                                          }),
+                                        ),
+                                        icon: Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 16,
+                                          color: p.muted,
+                                        ),
+                                        visualDensity: VisualDensity.compact,
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(
+                                            minWidth: 28, minHeight: 28),
+                                      ),
                                     if (selected)
                                       Icon(Icons.check_circle_rounded,
                                           size: 18, color: p.accent),

@@ -266,6 +266,24 @@ class ChatCacheStore {
     }
   }
 
+  Future<void> remove(String hostId, String sessionId) async {
+    if (hostId.isEmpty || sessionId.isEmpty) return;
+    final key = _cacheKey(hostId, sessionId);
+    _memory.remove(key);
+    _diskLru.remove(key);
+    _dirtyKeys.remove(key);
+    if (_lastByHost[hostId] == sessionId) {
+      _lastByHost.remove(hostId);
+    }
+    _indexDirty = true;
+    await ensureLoaded();
+    final prefs = _prefs;
+    if (prefs != null) {
+      await prefs.remove(_entryStorageKey(key));
+    }
+    await flush();
+  }
+
   void dispose() {
     _disposed = true;
     _flushTimer?.cancel();

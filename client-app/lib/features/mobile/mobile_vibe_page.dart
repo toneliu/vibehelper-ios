@@ -2462,6 +2462,31 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   constraints:
                       const BoxConstraints(minWidth: 28, minHeight: 28),
                 ),
+              if (connected && !s.id.startsWith('cdp:'))
+                IconButton(
+                  tooltip: '删除对话',
+                  onPressed: () => unawaited(
+                    confirmAndDeleteSession(
+                      context,
+                      ref,
+                      session: s,
+                      activeSessionId: selected ? s.id : null,
+                    ).then((deleted) {
+                      if (deleted) {
+                        unawaited(_loadProjects());
+                      }
+                    }),
+                  ),
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 16,
+                    color: p.muted,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints(minWidth: 28, minHeight: 28),
+                ),
               if (selected)
                 Icon(Icons.check_circle_rounded, size: 16, color: p.accent),
             ],
