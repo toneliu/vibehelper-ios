@@ -573,8 +573,6 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       int remoteBuild = 0;
       int remoteNativeVer = 0;
       String remoteNativeFp = '';
-      String remoteDartFp = '';
-      String remoteBuildId = '';
       String remoteSha256 = '';
       int remoteSize = 0;
       String remoteChangelog = '';
@@ -613,14 +611,6 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
                             rawManifest['native_fingerprint']) as String?)
                         ?.trim() ??
                     '';
-            remoteDartFp = ((iosPkg['dart_fingerprint'] ??
-                            rawManifest['dart_fingerprint']) as String?)
-                        ?.trim() ??
-                    '';
-            remoteBuildId = ((iosPkg['build_id'] ?? rawManifest['build_id'])
-                        as String?)
-                    ?.trim() ??
-                '';
             remoteSha256 = (iosPkg['sha256'] as String?)?.trim() ?? '';
             remoteSize = (iosPkg['size_bytes'] as num?)?.toInt() ?? 0;
             remoteChangelog = (iosPkg['changelog'] as String?)?.trim() ?? '';
@@ -666,18 +656,9 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
           (remoteNativeFp.isNotEmpty &&
               AppBuildInfo.nativeFingerprint.isNotEmpty &&
               remoteNativeFp != AppBuildInfo.nativeFingerprint);
-      bool buildNewer = remoteBuild > 0 && remoteBuild > state.clientBuild;
-      if (!buildNewer && remoteBuild == state.clientBuild) {
-        if (remoteDartFp.isNotEmpty && AppBuildInfo.dartFingerprint.isNotEmpty) {
-          buildNewer = remoteDartFp != AppBuildInfo.dartFingerprint;
-        } else {
-          buildNewer = remoteBuildId.isNotEmpty &&
-              AppBuildInfo.buildId.isNotEmpty &&
-              AppBuildInfo.buildId != 'local' &&
-              AppBuildInfo.buildId != 'dev' &&
-              remoteBuildId != AppBuildInfo.buildId;
-        }
-      }
+      // Same-build Dart/build_id differences reflect Shorebird OTA patches and
+      // must not trigger an AltStore IPA reinstall.
+      final buildNewer = remoteBuild > 0 && remoteBuild > state.clientBuild;
       if (!nativeChanged && !buildNewer) return null;
 
       return UpdateDecisionInfo(
