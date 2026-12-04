@@ -36,6 +36,7 @@ import 'mobile_mine_tab.dart';
 import 'mobile_session_drawer.dart';
 import 'offline_outbox.dart';
 import 'prompt_templates.dart';
+import 'queue_reconciler.dart';
 import 'remote_files_page.dart';
 import 'screen_annotate_page.dart';
 
@@ -117,8 +118,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   bool _uploadingFile = false;
   bool _holdingMic = false;
   bool _startedMicByHold = false;
-  final List<String> _localQueuedMessages = [];
-  final Map<String, DateTime> _localQueueAddedAt = {};
+  final List<OptimisticQueuedItem> _localQueuedItems = [];
   bool _queueExpanded = true;
   bool _appInBackground = false;
   bool _notifPermGranted = false;
@@ -517,23 +517,27 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     WindowContentMessage? prevContent,
     WindowContentMessage? nextContent,
   ) {
-    if (nextContent != null && _localQueuedMessages.isNotEmpty) {
-      final serverSet = nextContent.queuedMessages.toSet();
+    if (nextContent != null && _localQueuedItems.isNotEmpty) {
       final now = DateTime.now();
-      final beforeLen = _localQueuedMessages.length;
-      _localQueuedMessages.removeWhere((m) {
-        if (serverSet.contains(m)) {
-          _localQueueAddedAt.remove(m);
+      final beforeLen = _localQueuedItems.length;
+      final isIdle = nextContent.agentStatus != 'working';
+      _localQueuedItems.removeWhere((item) {
+        if (isIdle) return true;
+        if (isOptimisticQueueMatched(item.text, nextContent.queuedMessages)) {
           return true;
         }
-        final added = _localQueueAddedAt[m];
-        if (added != null && now.difference(added).inMilliseconds > 3500) {
-          _localQueueAddedAt.remove(m);
+        final elapsedMs = now.difference(item.addedAt).inMilliseconds;
+        if (elapsedMs >= 250 &&
+            nextContent.queuedMessages.length > item.baseServerQueueLen) {
+          return true;
+        }
+        if (elapsedMs > 3500) return true;
+        if (isConsumedIntoDialogBlocks(item.text, nextContent.dialogBlocks)) {
           return true;
         }
         return false;
       });
-      if (_localQueuedMessages.length != beforeLen && mounted) {
+      if (_localQueuedItems.length != beforeLen && mounted) {
         setState(() {});
       }
     }
@@ -756,9 +760,15 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         return;
       }
 
-      _lastLocalEditAt = DateTime.now();
+      final nowTap = DateTime.now();
+      if (overrideText == null &&
+          text == _lastSentText &&
+          nowTap.difference(_lastSentAt).inMilliseconds < 500) {
+        return;
+      }
+      _lastLocalEditAt = nowTap;
       _lastSentText = text;
-      _lastSentAt = _lastLocalEditAt;
+      _lastSentAt = nowTap;
       final winState = ref.read(windowControllerProvider);
       final selected = winState.selectedWindow;
       final connected =
@@ -834,15 +844,24 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           }
           if (isWorking &&
               !skipLocalQueue &&
-              !_localQueuedMessages.contains(text)) {
-            _localQueuedMessages.add(text);
-            _localQueueAddedAt[text] = DateTime.now();
+              !isOptimisticQueueMatched(
+                  text, _localQueuedItems.map((e) => e.text))) {
+            _localQueuedItems.add(
+              OptimisticQueuedItem(
+                text: text,
+                addedAt: DateTime.now(),
+                baseServerQueueLen:
+                    contentBeforeSend?.queuedMessages.length ?? 0,
+              ),
+            );
           }
         });
-        Future<void>.delayed(const Duration(milliseconds: 1200), () {
-          if (!mounted) return;
-          unawaited(ref.read(windowContentProvider.notifier).fetchContent());
-        });
+        for (final ms in const [450, 1200]) {
+          Future<void>.delayed(Duration(milliseconds: ms), () {
+            if (!mounted) return;
+            unawaited(ref.read(windowContentProvider.notifier).fetchContent());
+          });
+        }
       } else {
         if (overrideText == null && _inputCtrl.text.isEmpty && previousText.isNotEmpty) {
           _lastSyncedDraft = previousText;
@@ -926,8 +945,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       if (removeFromLocalQueue) {
         HapticFeedback.mediumImpact();
         setState(() {
-          _localQueuedMessages.remove(text);
-          _localQueueAddedAt.remove(text);
+          _localQueuedItems
+              .removeWhere((item) => isOptimisticQueueMatched(item.text, [text]));
         });
         ref.read(hostActionProvider).sendControlKey(
               key: 'vh:send_now:$text',
@@ -1860,12 +1879,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     ref.listen<String?>(
       windowContentProvider.select((s) => s.content?.agentStatus),
       (_, next) {
-        if (next != 'working' &&
-            (_localQueuedMessages.isNotEmpty || _localQueueAddedAt.isNotEmpty) &&
-            mounted) {
+        if (next != 'working' && _localQueuedItems.isNotEmpty && mounted) {
           setState(() {
-            _localQueuedMessages.clear();
-            _localQueueAddedAt.clear();
+            _localQueuedItems.clear();
           });
         }
       },
@@ -1998,7 +2014,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         onSelectProjectFilter: (id) =>
             setState(() => _selectedProjectFilterId = id),
         onReloadProjects: _loadProjects,
-        onStartNewSession: () => setState(() => _localQueuedMessages.clear()),
+        onStartNewSession: () => setState(() => _localQueuedItems.clear()),
         onOpenProjectIde: _openProjectIde,
         onConfirmDeleteProject: _confirmDeleteProject,
         onNavigateToChat: () => _switchToTab(0, skipContentFetch: true),
@@ -2550,14 +2566,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       return hay.contains(a.id);
     }).firstOrNull;
     final serverQueue = content?.queuedMessages ?? const <String>[];
-    final effectiveQueue = <String>[
-      ...serverQueue,
-      for (final m in _localQueuedMessages)
-        if (!serverQueue.contains(m) &&
-            now.difference(_localQueueAddedAt[m] ?? now).inMilliseconds <=
-                3500)
-          m,
-    ];
+    final effectiveQueue = buildEffectiveQueue(
+      serverQueue: serverQueue,
+      localItems: _localQueuedItems,
+      agentStatus: content?.agentStatus,
+      now: now,
+    );
 
     return Column(
       children: [
@@ -4031,8 +4045,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             final qText = queue[idx];
                             HapticFeedback.lightImpact();
                             setState(() {
-                              _localQueuedMessages.remove(qText);
-                              _localQueueAddedAt.remove(qText);
+                              _localQueuedItems.removeWhere((item) =>
+                                  isOptimisticQueueMatched(item.text, [qText]));
                             });
                             ref.read(hostActionProvider).sendControlKey(
                                   key: 'vh:delete_queued:$qText',

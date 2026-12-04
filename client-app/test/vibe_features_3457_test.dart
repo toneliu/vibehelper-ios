@@ -10,6 +10,7 @@ import 'package:vibehelper_client/features/mobile/dev_ports_sheet.dart';
 import 'package:vibehelper_client/features/mobile/mobile_session_drawer.dart';
 import 'package:vibehelper_client/features/mobile/offline_outbox.dart';
 import 'package:vibehelper_client/features/mobile/prompt_templates.dart';
+import 'package:vibehelper_client/features/mobile/queue_reconciler.dart';
 import 'package:vibehelper_client/features/mobile/screen_annotate_page.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
 import 'package:vibehelper_client/features/terminal/remote_terminal_view.dart';
@@ -467,6 +468,87 @@ void main() {
       await tester.pumpAndSettle();
       expect(newSessionCalls, 1);
       expect(navCalls, 2);
+    });
+  });
+
+  group('Queue reconciler prevents duplicate queue flash', () {
+    test('deduplicates multiline/truncated/grown host queue items', () {
+      final t0 = DateTime(2026, 12, 4, 17, 30, 0);
+
+      // 1. Multiline local prompt vs whitespace-collapsed server item -> 1 item
+      final q1 = buildEffectiveQueue(
+        serverQueue: ['请修复   登录接口   报错'],
+        localItems: [
+          OptimisticQueuedItem(
+            text: '请修复\n登录接口  报错',
+            addedAt: t0,
+            baseServerQueueLen: 0,
+          ),
+        ],
+        agentStatus: 'working',
+        now: t0.add(const Duration(milliseconds: 500)),
+      );
+      expect(q1, ['请修复   登录接口   报错']);
+
+      // 2. Long local prompt vs truncated IDE aria-label ending with ... -> 1 item
+      final q2 = buildEffectiveQueue(
+        serverQueue: ['请帮我重构整个认证模块并且补充完...'],
+        localItems: [
+          OptimisticQueuedItem(
+            text: '请帮我重构整个认证模块并且补充完整的单元测试和文档说明',
+            addedAt: t0,
+            baseServerQueueLen: 0,
+          ),
+        ],
+        agentStatus: 'working',
+        now: t0.add(const Duration(milliseconds: 400)),
+      );
+      expect(q2.length, 1);
+
+      // 3. Host queue count already grew beyond baseServerQueueLen after 250ms -> 1 item
+      final q3 = buildEffectiveQueue(
+        serverQueue: ['完全不同摘要标签'],
+        localItems: [
+          OptimisticQueuedItem(
+            text: '发送的原始较长消息内容',
+            addedAt: t0,
+            baseServerQueueLen: 0,
+          ),
+        ],
+        agentStatus: 'working',
+        now: t0.add(const Duration(milliseconds: 450)),
+      );
+      expect(q3, ['完全不同摘要标签']);
+
+      // 4. Before server catches up (<250ms and queue len unchanged) -> shows optimistic item
+      final q4 = buildEffectiveQueue(
+        serverQueue: const [],
+        localItems: [
+          OptimisticQueuedItem(
+            text: '刚发送的排队任务',
+            addedAt: t0,
+            baseServerQueueLen: 0,
+          ),
+        ],
+        agentStatus: 'working',
+        now: t0.add(const Duration(milliseconds: 100)),
+      );
+      expect(q4, ['刚发送的排队任务']);
+
+      // 5. Agent finished working -> optimistic queue suppressed cleanly
+      final q5 = buildEffectiveQueue(
+        serverQueue: const [],
+        localItems: [
+          OptimisticQueuedItem(
+            text: '刚发送的排队任务',
+            addedAt: t0,
+            baseServerQueueLen: 0,
+          ),
+        ],
+        agentStatus: 'idle',
+        now: t0.add(const Duration(milliseconds: 100)),
+      );
+      expect(q5, isEmpty);
     });
   });
 }
