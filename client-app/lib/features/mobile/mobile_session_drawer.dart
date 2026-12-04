@@ -27,6 +27,7 @@ class MobileSessionDrawer extends ConsumerWidget {
     required this.onStartNewSession,
     required this.onOpenProjectIde,
     required this.onConfirmDeleteProject,
+    this.onNavigateToChat,
   });
 
   final VibePalette palette;
@@ -41,6 +42,7 @@ class MobileSessionDrawer extends ConsumerWidget {
   final VoidCallback onStartNewSession;
   final Future<void> Function(ProjectItem proj) onOpenProjectIde;
   final Future<void> Function(ProjectItem proj) onConfirmDeleteProject;
+  final VoidCallback? onNavigateToChat;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -166,6 +168,7 @@ class MobileSessionDrawer extends ConsumerWidget {
                               ref
                                   .read(windowContentProvider.notifier)
                                   .startNewSession();
+                              onNavigateToChat?.call();
                             }
                           : null,
                       icon: const Icon(Icons.add_comment_outlined, size: 15),
@@ -654,6 +657,7 @@ class MobileSessionDrawer extends ConsumerWidget {
           ref
               .read(windowContentProvider.notifier)
               .selectSession(s.id, title: s.title);
+          onNavigateToChat?.call();
         },
         onLongPress: connected ? () => unawaited(openAssign()) : null,
         child: Container(

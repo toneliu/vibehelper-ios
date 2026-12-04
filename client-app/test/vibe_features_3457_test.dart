@@ -2,15 +2,20 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vibehelper_client/core/theme.dart';
 import 'package:vibehelper_client/features/mobile/dev_ports_sheet.dart';
+import 'package:vibehelper_client/features/mobile/mobile_session_drawer.dart';
 import 'package:vibehelper_client/features/mobile/offline_outbox.dart';
 import 'package:vibehelper_client/features/mobile/prompt_templates.dart';
 import 'package:vibehelper_client/features/mobile/screen_annotate_page.dart';
+import 'package:vibehelper_client/features/reader/window_content_controller.dart';
 import 'package:vibehelper_client/features/terminal/remote_terminal_view.dart';
 import 'package:vibehelper_client/features/terminal/terminal_helpers.dart';
+import 'package:vibehelper_client/features/windows/window_controller.dart';
+import 'package:vibehelper_client/protocol/messages.dart';
 import 'package:xterm/xterm.dart';
 
 Future<Uint8List> _makeTinyPng(int width, int height) async {
@@ -397,6 +402,71 @@ void main() {
       // Empty terminal shows toast instead of calling onSendToAi.
       expect(sent, isNull);
       expect(find.text('终端暂无内容可发送'), findsOneWidget);
+    });
+
+    testWidgets(
+        'MobileSessionDrawer navigates back to Chat tab on session tap or 新建会话',
+        (tester) async {
+      int navCalls = 0;
+      int newSessionCalls = 0;
+      const contentState = WindowContentState(
+        content: WindowContentMessage(
+          activeSessionId: 'antigravity:s1',
+          sessions: [
+            AgentSessionItem(
+              id: 'antigravity:s1',
+              title: '当前会话',
+              turnCount: 3,
+            ),
+            AgentSessionItem(
+              id: 'antigravity:s2',
+              title: '目标会话二',
+              turnCount: 5,
+            ),
+          ],
+        ),
+      );
+
+      final scaffoldKey = GlobalKey<ScaffoldState>();
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: Scaffold(
+              key: scaffoldKey,
+              drawer: MobileSessionDrawer(
+                palette: VibePalette.dark,
+                contentState: contentState,
+                connected: true,
+                winState: const WindowListState(),
+                projects: const [],
+                defaultProjectRoot: '',
+                selectedProjectFilterId: null,
+                onSelectProjectFilter: (_) {},
+                onReloadProjects: () async {},
+                onStartNewSession: () => newSessionCalls++,
+                onOpenProjectIde: (_) async {},
+                onConfirmDeleteProject: (_) async {},
+                onNavigateToChat: () => navCalls++,
+              ),
+              body: const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      );
+
+      scaffoldKey.currentState!.openDrawer();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('目标会话二'));
+      await tester.pumpAndSettle();
+      expect(navCalls, 1);
+
+      scaffoldKey.currentState!.openDrawer();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('新建会话'));
+      await tester.pumpAndSettle();
+      expect(newSessionCalls, 1);
+      expect(navCalls, 2);
     });
   });
 }

@@ -1234,7 +1234,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   // Tab Switching & Multi-Host / CDP Probing
   // ---------------------------------------------------------------------------
 
-  void _switchToTab(int nextTab) {
+  void _switchToTab(int nextTab, {bool skipContentFetch = false}) {
     if (_tabIndex == nextTab) return;
     final prevTab = _tabIndex;
     setState(() {
@@ -1268,7 +1268,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
     if (nextTab == 0) {
       unawaited(OverlayNotifier.cancelSystemNotification());
-      if (connected) {
+      if (connected && !skipContentFetch) {
         unawaited(contentCtrl.fetchContent());
       }
     } else if (nextTab == 1 && connected) {
@@ -2001,6 +2001,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         onStartNewSession: () => setState(() => _localQueuedMessages.clear()),
         onOpenProjectIde: _openProjectIde,
         onConfirmDeleteProject: _confirmDeleteProject,
+        onNavigateToChat: () => _switchToTab(0, skipContentFetch: true),
       ),
       body: Container(
         decoration: p.isDark
