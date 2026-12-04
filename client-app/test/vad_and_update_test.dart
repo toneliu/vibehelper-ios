@@ -315,5 +315,29 @@ void main() {
       expect(withEnter?.text, 'ls');
       expect(withEnter?.autoEnter, true);
     });
+
+    test('StartStreamMessage & StreamStateMessage preserve monitor_index and system_audio fields', () {
+      final start = StartStreamMessage(
+        transport: 'webrtc',
+        mode: 'screen',
+        monitorIndex: 1,
+        includeSystemAudio: true,
+      );
+      final encoded = jsonDecode(start.encode()) as Map<String, dynamic>;
+      expect(encoded['monitor_index'], 1);
+      expect(encoded['include_system_audio'], true);
+
+      final parsed = parseHostMessage(jsonEncode({
+        'type': 'stream_state',
+        'status': 'streaming',
+        'transport': 'webrtc',
+        'mode': 'screen',
+        'system_audio_active': true,
+      }));
+      expect(parsed, isA<StreamStateMessage>());
+      final stMsg = parsed! as StreamStateMessage;
+      expect(stMsg.systemAudioActive, true);
+      expect(stMsg.status, 'streaming');
+    });
   });
 }

@@ -517,6 +517,7 @@ class StartStreamMessage extends ProtocolMessage {
     this.codec = 'vp8',
     this.quality = 62,
     this.maxWidth = 960,
+    this.includeSystemAudio = false,
     super.requestId,
     super.timestamp,
   });
@@ -530,6 +531,7 @@ class StartStreamMessage extends ProtocolMessage {
   final String codec;
   final int quality;
   final int maxWidth;
+  final bool includeSystemAudio;
 
   @override
   String get type => 'start_stream';
@@ -546,6 +548,7 @@ class StartStreamMessage extends ProtocolMessage {
         'codec': codec,
         'quality': quality,
         'max_width': maxWidth,
+        'include_system_audio': includeSystemAudio,
       };
 }
 
@@ -578,6 +581,7 @@ class StreamStateMessage extends ProtocolMessage {
     this.width,
     this.height,
     this.fps,
+    this.systemAudioActive = false,
     this.error,
     super.requestId,
     super.timestamp,
@@ -591,6 +595,7 @@ class StreamStateMessage extends ProtocolMessage {
   final int? width;
   final int? height;
   final int? fps;
+  final bool systemAudioActive;
   final String? error;
 
   @override
@@ -606,6 +611,7 @@ class StreamStateMessage extends ProtocolMessage {
         width: (json['width'] as num?)?.toInt(),
         height: (json['height'] as num?)?.toInt(),
         fps: (json['fps'] as num?)?.toInt(),
+        systemAudioActive: json['system_audio_active'] as bool? ?? false,
         error: json['error'] as String?,
         requestId: json['request_id'] as String?,
         timestamp: (json['timestamp'] as num?)?.toInt(),
@@ -622,6 +628,7 @@ class StreamStateMessage extends ProtocolMessage {
         if (width != null) 'width': width,
         if (height != null) 'height': height,
         if (fps != null) 'fps': fps,
+        'system_audio_active': systemAudioActive,
         if (error != null) 'error': error,
       };
 }

@@ -42,6 +42,10 @@ class RemoteStreamState {
     this.audioChunksSent = 0,
     this.audioVoiceActive = false,
     this.audioSkippedSilenceChunks = 0,
+    this.monitorIndex = 0,
+    this.monitorCount = 1,
+    this.systemAudioEnabled = false,
+    this.systemAudioActive = false,
   });
 
   final StreamPhase phase;
@@ -62,6 +66,10 @@ class RemoteStreamState {
   final int audioChunksSent;
   final bool audioVoiceActive;
   final int audioSkippedSilenceChunks;
+  final int monitorIndex;
+  final int monitorCount;
+  final bool systemAudioEnabled;
+  final bool systemAudioActive;
 
   String get qualityPresetLabel => switch (qualityPreset) {
         'eco' => '省流',
@@ -101,6 +109,10 @@ class RemoteStreamState {
     int? audioChunksSent,
     bool? audioVoiceActive,
     int? audioSkippedSilenceChunks,
+    int? monitorIndex,
+    int? monitorCount,
+    bool? systemAudioEnabled,
+    bool? systemAudioActive,
   }) {
     return RemoteStreamState(
       phase: phase ?? this.phase,
@@ -125,6 +137,10 @@ class RemoteStreamState {
       audioVoiceActive: audioVoiceActive ?? this.audioVoiceActive,
       audioSkippedSilenceChunks:
           audioSkippedSilenceChunks ?? this.audioSkippedSilenceChunks,
+      monitorIndex: monitorIndex ?? this.monitorIndex,
+      monitorCount: monitorCount ?? this.monitorCount,
+      systemAudioEnabled: systemAudioEnabled ?? this.systemAudioEnabled,
+      systemAudioActive: systemAudioActive ?? this.systemAudioActive,
     );
   }
 }
@@ -221,6 +237,38 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
     state = state.copyWith(fps: fps);
   }
 
+  void setMonitorCount(int count) {
+    final safeCount = count < 1 ? 1 : count;
+    final clampedIdx = state.monitorIndex >= safeCount ? 0 : state.monitorIndex;
+    state = state.copyWith(
+      monitorCount: safeCount,
+      monitorIndex: clampedIdx,
+    );
+  }
+
+  Future<void> cycleMonitor() async {
+    if (state.monitorCount <= 1) return;
+    final next = (state.monitorIndex + 1) % state.monitorCount;
+    state = state.copyWith(monitorIndex: next, mode: 'screen');
+    if (state.isStreaming || state.phase == StreamPhase.starting) {
+      await startStream(overrideMode: 'screen');
+    }
+  }
+
+  Future<void> toggleSystemAudio() async {
+    final next = !state.systemAudioEnabled;
+    final nextTransport =
+        next && state.transport != 'webrtc' ? 'webrtc' : state.transport;
+    state = state.copyWith(
+      systemAudioEnabled: next,
+      transport: nextTransport,
+      systemAudioActive: next ? state.systemAudioActive : false,
+    );
+    if (state.isStreaming || state.phase == StreamPhase.starting) {
+      await startStream(overrideTransport: nextTransport);
+    }
+  }
+
   Future<void> cycleQualityPreset() async {
     final next = switch (state.qualityPreset) {
       'eco' => 'balanced',
@@ -277,10 +325,12 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
         mode: effectiveMode,
         transport: transport,
         targetWindowId: effectiveMode == 'window' ? targetWindowId : null,
+        monitorIndex: state.monitorIndex,
         fps: transport == 'ws_mjpeg' ? presetFps : 20,
         codec: 'vp8',
         quality: presetQuality,
         maxWidth: presetMaxWidth,
+        includeSystemAudio: state.systemAudioEnabled && transport == 'webrtc',
       ),
     );
   }
@@ -698,6 +748,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
             phase: StreamPhase.starting,
             streamId: msg.streamId,
             transport: msg.transport ?? state.transport,
+            systemAudioActive: msg.systemAudioActive,
             videoWidth: (msg.width != null && msg.width! > 0)
                 ? msg.width
                 : state.videoWidth,
@@ -710,6 +761,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
             phase: StreamPhase.streaming,
             streamId: msg.streamId,
             transport: msg.transport ?? state.transport,
+            systemAudioActive: msg.systemAudioActive,
             videoWidth: (msg.width != null && msg.width! > 0)
                 ? msg.width
                 : state.videoWidth,
@@ -722,6 +774,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
           unawaited(_cleanupPeer(resetPhase: false));
           state = state.copyWith(
             phase: StreamPhase.error,
+            systemAudioActive: false,
             error: msg.error ?? '推流失败',
           );
         case 'stopped':
@@ -782,6 +835,12 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
     pc.onTrack = (RTCTrackEvent event) {
       if (event.track.kind == 'video') {
         unawaited(_attachVideoTrack(event));
+      } else if (event.track.kind == 'audio') {
+        unawaited(() async {
+          try {
+            await Helper.setSpeakerphoneOn(true);
+          } catch (_) {}
+        }());
       }
     };
 
@@ -879,6 +938,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
       state = state.copyWith(
         phase: StreamPhase.idle,
         hasVideoTrack: false,
+        systemAudioActive: false,
         clearLiveFrame: true,
         liveFrameCount: 0,
         clearStreamId: true,

@@ -28,9 +28,11 @@ import '../update/update_controller.dart';
 import '../windows/window_controller.dart';
 import '../windows/window_selector_panel.dart';
 import 'access_log_sheet.dart';
+import 'host_monitor_card.dart';
 import 'host_security_sheet.dart';
 import 'ide_account_sheet.dart';
 import 'project_sheets.dart';
+import 'remote_files_page.dart';
 
 /// LingGuang-inspired minimalist 5-tab Android Vibe Coding console.
 ///
@@ -85,7 +87,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   bool _resettingScreenIme = false;
   double _lastBottomViewInset = 0.0;
   bool _screenAutoIme = true;
-  String _screenTouchMode = 'tap'; // 'tap' | 'scroll' | 'drag'
+  String _screenTouchMode = 'tap'; // 'tap' | 'trackpad' | 'scroll' | 'drag'
+  Offset _virtualCursorNorm = const Offset(0.5, 0.5);
+  final Set<String> _stickyModifiers = <String>{};
   bool _screenImmersive = false;
   bool _screenLandscape = false;
   bool _screenShowShortcutBar = true;
@@ -1182,6 +1186,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         _screenKeyboardOpen = false;
         _screenImmersive = false;
         _screenLandscape = false;
+        _stickyModifiers.clear();
       }
     });
     if (nextTab != 1) {
@@ -1209,6 +1214,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         unawaited(contentCtrl.fetchContent());
       }
     } else if (nextTab == 1 && connected) {
+      unawaited(_fetchMonitors());
       if (_screenSubMode == 0) {
         unawaited(contentCtrl.fetchSnapshot());
       } else {
@@ -2343,6 +2349,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       isActiveTab: _tabIndex == 2,
                       hostOs: connSnap.hostInfo?.os ?? '',
                       palette: p,
+                      onOpenFiles: (cwd) =>
+                          _openRemoteFilesPage(initialPath: cwd),
                     ),
                     _buildHostTab(
                       p: p,
@@ -4796,11 +4804,62 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     });
   }
 
+  Future<void> _fetchMonitors() async {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null) return;
+    final client = createPinnedHttpClient(
+      pinnedCertSha256: settings.activeHost.tlsCertSha256,
+      connectionTimeout: const Duration(seconds: 4),
+    );
+    try {
+      final req = await client.getUrl(Uri.parse('$base/api/monitors'));
+      applyAuthHeaders(req, settings.token);
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode != 200) return;
+      final data = jsonDecode(body);
+      if (data is Map<String, dynamic>) {
+        final monitors = data['monitors'];
+        if (monitors is List && mounted) {
+          ref
+              .read(remoteStreamProvider.notifier)
+              .setMonitorCount(monitors.length);
+        }
+      }
+    } catch (_) {
+      // Non-fatal; multi-monitor switcher simply stays hidden if endpoint unavailable.
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  void _openRemoteFilesPage({String? initialPath}) {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null) return;
+    final p = VibeTheme.paletteOf(context);
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RemoteFilesPage(
+          hostHttpBase: base,
+          hostToken: settings.token,
+          tlsCertSha256: settings.activeHost.tlsCertSha256,
+          palette: p,
+          initialPath: initialPath,
+        ),
+      ),
+    );
+  }
+
   void _closeRemoteKeyboard() {
     _screenInputFocus.unfocus();
     unawaited(SystemChannels.textInput.invokeMethod('TextInput.hide'));
-    if (_screenKeyboardOpen) {
-      setState(() => _screenKeyboardOpen = false);
+    if (_screenKeyboardOpen || _stickyModifiers.isNotEmpty) {
+      setState(() {
+        _screenKeyboardOpen = false;
+        _stickyModifiers.clear();
+      });
     }
   }
 
@@ -4817,11 +4876,29 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         ref.read(socketSnapshotProvider).valueOrNull?.isConnected ?? false;
     if (!connected) return;
     final streamCtrl = ref.read(remoteStreamProvider.notifier);
+    final stickyMods = _stickyModifiers.isNotEmpty
+        ? _stickyModifiers.toList()
+        : const <String>[];
+    if (_stickyModifiers.isNotEmpty) {
+      setState(() => _stickyModifiers.clear());
+    }
     if (action.controlKey != null) {
       HapticFeedback.selectionClick();
-      streamCtrl.sendRemoteKey(action.controlKey!);
+      streamCtrl.sendRemoteKey(action.controlKey!, modifiers: stickyMods);
     } else if (action.text != null && action.text!.isNotEmpty) {
-      streamCtrl.sendRemoteText(action.text!, autoEnter: action.autoEnter);
+      final text = action.text!;
+      if (stickyMods.isNotEmpty && text.length == 1) {
+        HapticFeedback.selectionClick();
+        if (text == ' ') {
+          streamCtrl.sendRemoteKey('space', modifiers: stickyMods);
+        } else if (text == '\n' || text == '\r') {
+          streamCtrl.sendRemoteKey('enter', modifiers: stickyMods);
+        } else {
+          streamCtrl.sendRemoteKey(text.toLowerCase(), modifiers: stickyMods);
+        }
+      } else {
+        streamCtrl.sendRemoteText(text, autoEnter: action.autoEnter);
+      }
     }
   }
 
@@ -5156,6 +5233,37 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             }
                           : null,
                     ),
+                    SwitchListTile(
+                      secondary: Icon(
+                        streamState.systemAudioEnabled
+                            ? Icons.volume_up_rounded
+                            : Icons.volume_off_rounded,
+                        color: streamState.systemAudioActive
+                            ? p.success
+                            : (streamState.systemAudioEnabled
+                                ? p.accent
+                                : p.muted),
+                      ),
+                      title: Text(
+                        '电脑声音回传 (WebRTC)',
+                        style: TextStyle(color: p.text, fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        streamState.systemAudioEnabled
+                            ? (streamState.systemAudioActive
+                                ? '电脑音频已通过 WebRTC 实时回传手机'
+                                : '等待电脑系统音频流连接…')
+                            : '在 WebRTC 实时画面模式下监听电脑系统声音',
+                        style: TextStyle(color: p.muted, fontSize: 11.5),
+                      ),
+                      value: streamState.systemAudioEnabled,
+                      onChanged: connected
+                          ? (_) {
+                              Navigator.of(sheetCtx).pop();
+                              unawaited(streamCtrl.toggleSystemAudio());
+                            }
+                          : null,
+                    ),
                     ListTile(
                       leading: Icon(Icons.desktop_windows_rounded, color: p.accent),
                       title: Text('切换目标窗口',
@@ -5203,6 +5311,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     final contentCtrl = ref.read(windowContentProvider.notifier);
     final streamCtrl = ref.read(remoteStreamProvider.notifier);
     final modeLabel = switch (_screenTouchMode) {
+      'trackpad' => '触控板',
       'scroll' => '滚轮',
       'drag' => '拖拽',
       _ => '点击',
@@ -5292,6 +5401,40 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                               : null,
                         ),
                         const SizedBox(width: 6),
+                        if (streamState.mode == 'screen' &&
+                            streamState.monitorCount > 1) ...[
+                          _screenPill(
+                            p: p,
+                            label:
+                                '屏${streamState.monitorIndex + 1}/${streamState.monitorCount}',
+                            active: true,
+                            icon: Icons.desktop_windows_rounded,
+                            onTap: connected
+                                ? () {
+                                    HapticFeedback.selectionClick();
+                                    unawaited(streamCtrl.cycleMonitor());
+                                  }
+                                : null,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        if (streamState.systemAudioEnabled) ...[
+                          _screenPill(
+                            p: p,
+                            label: streamState.systemAudioActive
+                                ? '声音:开'
+                                : '声音:待',
+                            active: streamState.systemAudioActive,
+                            icon: Icons.volume_up_rounded,
+                            textColor: streamState.systemAudioActive
+                                ? p.success
+                                : p.accent,
+                            onTap: connected
+                                ? () => unawaited(streamCtrl.toggleSystemAudio())
+                                : null,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                       ],
                       _screenPill(
                         p: p,
@@ -5352,15 +5495,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         p: p,
                         label: '模式:$modeLabel',
                         active: _screenTouchMode != 'tap',
-                        icon: _screenTouchMode == 'scroll'
-                            ? Icons.swap_vert_rounded
-                            : (_screenTouchMode == 'drag'
-                                ? Icons.open_with_rounded
-                                : Icons.touch_app_rounded),
+                        icon: switch (_screenTouchMode) {
+                          'trackpad' => Icons.mouse_rounded,
+                          'scroll' => Icons.swap_vert_rounded,
+                          'drag' => Icons.open_with_rounded,
+                          _ => Icons.touch_app_rounded,
+                        },
                         onTap: () {
                           HapticFeedback.selectionClick();
                           final next = switch (_screenTouchMode) {
-                            'tap' => 'scroll',
+                            'tap' => 'trackpad',
+                            'trackpad' => 'scroll',
                             'scroll' => 'drag',
                             _ => 'tap',
                           };
@@ -5450,6 +5595,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     required bool connected,
     required RemoteStreamController streamCtrl,
   }) {
+    const stickyMods = <(String, String)>[
+      ('Ctrl', 'ctrl'),
+      ('Alt', 'alt'),
+      ('Shift', 'shift'),
+      ('Win+', 'meta'),
+    ];
     const shortcuts = <(String, String, List<String>)>[
       ('Esc', 'esc', []),
       ('Tab', 'tab', []),
@@ -5469,21 +5620,90 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       ('Win', 'meta', []),
     ];
 
+    final totalCount = stickyMods.length + shortcuts.length;
+
     return Container(
       height: 36,
       padding: const EdgeInsets.symmetric(horizontal: 14),
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        itemCount: shortcuts.length,
+        itemCount: totalCount,
         separatorBuilder: (_, __) => const SizedBox(width: 6),
         itemBuilder: (_, idx) {
-          final (label, keyName, mods) = shortcuts[idx];
+          if (idx < stickyMods.length) {
+            final (label, modKey) = stickyMods[idx];
+            final active = _stickyModifiers.contains(modKey);
+            return InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: connected
+                  ? () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        if (active) {
+                          _stickyModifiers.remove(modKey);
+                        } else {
+                          _stickyModifiers.add(modKey);
+                        }
+                      });
+                    }
+                  : null,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: active
+                      ? p.accent.withValues(alpha: 0.22)
+                      : p.panel,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: active ? p.accent : p.border,
+                    width: active ? 1.3 : 1.0,
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (active) ...[
+                      Container(
+                        width: 5,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: p.accent,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        fontFamily: 'monospace',
+                        color: !connected
+                            ? p.muted
+                            : (active ? p.accent : p.text),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          final (label, keyName, mods) = shortcuts[idx - stickyMods.length];
           return InkWell(
             borderRadius: BorderRadius.circular(8),
             onTap: connected
                 ? () {
                     HapticFeedback.selectionClick();
-                    streamCtrl.sendRemoteKey(keyName, modifiers: mods);
+                    final merged = <String>{...mods, ..._stickyModifiers}
+                        .toList();
+                    if (_stickyModifiers.isNotEmpty) {
+                      setState(() => _stickyModifiers.clear());
+                    }
+                    streamCtrl.sendRemoteKey(keyName, modifiers: merged);
                   }
                 : null,
             child: Container(
@@ -5635,6 +5855,19 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onTapUp: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
+                    if (_screenTouchMode == 'trackpad') {
+                      final ripplePos = Offset(
+                        r.left + _virtualCursorNorm.dx * r.width,
+                        r.top + _virtualCursorNorm.dy * r.height,
+                      );
+                      _triggerScreenRipple(ripplePos, p.accent);
+                      ctrl.sendPointer(
+                        action: 'click',
+                        xNorm: _virtualCursorNorm.dx,
+                        yNorm: _virtualCursorNorm.dy,
+                      );
+                      return;
+                    }
                     if (!r.contains(d.localPosition)) return;
                     _triggerScreenRipple(d.localPosition, p.accent);
                     ctrl.sendPointer(
@@ -5646,6 +5879,19 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onDoubleTapDown: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
+                    if (_screenTouchMode == 'trackpad') {
+                      final ripplePos = Offset(
+                        r.left + _virtualCursorNorm.dx * r.width,
+                        r.top + _virtualCursorNorm.dy * r.height,
+                      );
+                      _triggerScreenRipple(ripplePos, p.success);
+                      ctrl.sendPointer(
+                        action: 'double_click',
+                        xNorm: _virtualCursorNorm.dx,
+                        yNorm: _virtualCursorNorm.dy,
+                      );
+                      return;
+                    }
                     if (!r.contains(d.localPosition)) return;
                     _triggerScreenRipple(d.localPosition, p.success);
                     ctrl.sendPointer(
@@ -5657,6 +5903,21 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onLongPressStart: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
+                    if (_screenTouchMode == 'trackpad') {
+                      HapticFeedback.mediumImpact();
+                      final ripplePos = Offset(
+                        r.left + _virtualCursorNorm.dx * r.width,
+                        r.top + _virtualCursorNorm.dy * r.height,
+                      );
+                      _triggerScreenRipple(ripplePos, p.warning);
+                      ctrl.sendPointer(
+                        action: 'right_click',
+                        button: 'right',
+                        xNorm: _virtualCursorNorm.dx,
+                        yNorm: _virtualCursorNorm.dy,
+                      );
+                      return;
+                    }
                     if (!r.contains(d.localPosition)) return;
                     HapticFeedback.mediumImpact();
                     _triggerScreenRipple(d.localPosition, p.warning);
@@ -5670,6 +5931,20 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onSecondaryTapUp: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
+                    if (_screenTouchMode == 'trackpad') {
+                      final ripplePos = Offset(
+                        r.left + _virtualCursorNorm.dx * r.width,
+                        r.top + _virtualCursorNorm.dy * r.height,
+                      );
+                      _triggerScreenRipple(ripplePos, p.warning);
+                      ctrl.sendPointer(
+                        action: 'right_click',
+                        button: 'right',
+                        xNorm: _virtualCursorNorm.dx,
+                        yNorm: _virtualCursorNorm.dy,
+                      );
+                      return;
+                    }
                     if (!r.contains(d.localPosition)) return;
                     _triggerScreenRipple(d.localPosition, p.warning);
                     ctrl.sendPointer(
@@ -5700,6 +5975,30 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ? (d) {
                           if (!st.isVideoStreaming) return;
                           final r = _fitRect(box, st.aspectRatio);
+                          if (_screenTouchMode == 'trackpad') {
+                            final dxNorm = r.width > 0
+                                ? (d.delta.dx * 1.35) / r.width
+                                : 0.0;
+                            final dyNorm = r.height > 0
+                                ? (d.delta.dy * 1.35) / r.height
+                                : 0.0;
+                            final next = Offset(
+                              (_virtualCursorNorm.dx + dxNorm).clamp(0.0, 1.0),
+                              (_virtualCursorNorm.dy + dyNorm).clamp(0.0, 1.0),
+                            );
+                            setState(() => _virtualCursorNorm = next);
+                            final now = DateTime.now();
+                            if (now.difference(_lastDragMoveAt).inMilliseconds >=
+                                24) {
+                              _lastDragMoveAt = now;
+                              ctrl.sendPointer(
+                                action: 'move',
+                                xNorm: next.dx,
+                                yNorm: next.dy,
+                              );
+                            }
+                            return;
+                          }
                           if (!r.contains(d.localPosition)) return;
                           final xn = (d.localPosition.dx - r.left) / r.width;
                           final yn = (d.localPosition.dy - r.top) / r.height;
@@ -5797,6 +6096,53 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             textAlign: TextAlign.center,
                             style: TextStyle(color: p.muted, fontSize: 13),
                           ),
+                        ),
+                      if (_screenTouchMode == 'trackpad' && st.isVideoStreaming)
+                        Builder(
+                          builder: (_) {
+                            final r = _fitRect(box, st.aspectRatio);
+                            final cx = r.left + _virtualCursorNorm.dx * r.width;
+                            final cy = r.top + _virtualCursorNorm.dy * r.height;
+                            return Stack(
+                              children: [
+                                Positioned(
+                                  left: cx - 10,
+                                  top: cy - 10,
+                                  child: IgnorePointer(
+                                    child: Container(
+                                      width: 20,
+                                      height: 20,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: p.accent.withValues(alpha: 0.25),
+                                        border: Border.all(
+                                          color: Colors.white,
+                                          width: 1.8,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black
+                                                .withValues(alpha: 0.45),
+                                            blurRadius: 4,
+                                          ),
+                                        ],
+                                      ),
+                                      child: Center(
+                                        child: Container(
+                                          width: 5,
+                                          height: 5,
+                                          decoration: BoxDecoration(
+                                            color: p.accent,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
                         ),
                       if (_tapRipplePos != null)
                         Positioned(
@@ -5979,6 +6325,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             ),
             const SizedBox(height: 10),
           ],
+
+          // Host Resource Monitor, Live Logs & Remote Files
+          HostMonitorCard(
+            hostHttpBase: httpBaseFromWsUrl(settings.wsUrl),
+            hostToken: settings.token,
+            tlsCertSha256: settings.activeHost.tlsCertSha256,
+            connected: connected,
+            palette: p,
+            onOpenFiles: () => _openRemoteFilesPage(),
+          ),
+          const SizedBox(height: 10),
 
           // Host Security & Device Pairing Card
           InkWell(

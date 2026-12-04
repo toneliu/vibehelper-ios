@@ -4,11 +4,51 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
 
-/// Interactive remote terminal tab backed by `/ws/terminal`.
+class _TerminalTab {
+  _TerminalTab({
+    required this.id,
+    required this.label,
+    required this.remoteOs,
+  });
+
+  final int id;
+  final String label;
+  final ScrollController scrollCtrl = ScrollController();
+  final List<String> history = [];
+
+  WebSocket? ws;
+  StreamSubscription<dynamic>? wsSub;
+  bool connecting = false;
+  bool ready = false;
+  String shellName = 'terminal';
+  String remoteOs;
+  String cwd = '';
+  String statusText = '未连接';
+  String buffer = '';
+  int historyIdx = -1;
+
+  void disconnect() {
+    unawaited(wsSub?.cancel());
+    wsSub = null;
+    final old = ws;
+    ws = null;
+    if (old != null) {
+      unawaited(old.close());
+    }
+  }
+
+  void dispose() {
+    disconnect();
+    scrollCtrl.dispose();
+  }
+}
+
+/// Interactive multi-tab remote terminal backed by `/ws/terminal` with persisted snippets.
 class RemoteTerminalView extends StatefulWidget {
   const RemoteTerminalView({
     super.key,
@@ -19,6 +59,7 @@ class RemoteTerminalView extends StatefulWidget {
     required this.isActiveTab,
     required this.hostOs,
     required this.palette,
+    this.onOpenFiles,
   });
 
   final String wsUrl;
@@ -28,6 +69,7 @@ class RemoteTerminalView extends StatefulWidget {
   final bool isActiveTab;
   final String hostOs;
   final VibePalette palette;
+  final void Function(String cwd)? onOpenFiles;
 
   @override
   State<RemoteTerminalView> createState() => _RemoteTerminalViewState();
@@ -35,6 +77,8 @@ class RemoteTerminalView extends StatefulWidget {
 
 class _RemoteTerminalViewState extends State<RemoteTerminalView> {
   static const int _maxBufferChars = 60000;
+  static const int _maxTabs = 6;
+  static const String _snippetsPrefsKey = 'vh_terminal_snippets_v1';
   static final RegExp _oscRe =
       RegExp(r'\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)');
   static final RegExp _csiRe = RegExp(r'\x1B\[[0-?]*[ -/]*[@-~]');
@@ -42,27 +86,27 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
 
   final TextEditingController _cmdCtrl = TextEditingController();
   final FocusNode _cmdFocus = FocusNode();
-  final ScrollController _scrollCtrl = ScrollController();
 
-  WebSocket? _ws;
-  StreamSubscription<dynamic>? _wsSub;
-  bool _connecting = false;
-  bool _ready = false;
-  String _shellName = 'terminal';
-  String _remoteOs = '';
-  String _cwd = '';
-  String _statusText = '未连接';
-  String _buffer = '';
+  final List<_TerminalTab> _tabs = [];
+  int _activeTabIdx = 0;
+  int _nextTabSeq = 1;
+  List<String> _customSnippets = const [];
 
-  final List<String> _history = [];
-  int _historyIdx = -1;
+  _TerminalTab get _activeTab => _tabs[_activeTabIdx];
 
   @override
   void initState() {
     super.initState();
-    _remoteOs = widget.hostOs.toLowerCase();
+    _tabs.add(
+      _TerminalTab(
+        id: _nextTabSeq++,
+        label: '终端 1',
+        remoteOs: widget.hostOs.toLowerCase(),
+      ),
+    );
+    unawaited(_loadSnippets());
     if (widget.isActiveTab && widget.hostConnected) {
-      unawaited(_connect());
+      unawaited(_connectTab(_activeTab));
     }
   }
 
@@ -70,39 +114,126 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
   void didUpdateWidget(covariant RemoteTerminalView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.wsUrl != oldWidget.wsUrl || widget.token != oldWidget.token) {
-      _disconnect();
-      if (mounted) {
-        setState(() {
-          _buffer = '';
-          _ready = false;
-          _remoteOs = widget.hostOs.toLowerCase();
-          _statusText = '未连接';
-        });
+      for (final tab in _tabs) {
+        tab.disconnect();
+        tab.buffer = '';
+        tab.ready = false;
+        tab.remoteOs = widget.hostOs.toLowerCase();
+        tab.statusText = '未连接';
       }
+      if (mounted) setState(() {});
       if (widget.isActiveTab && widget.hostConnected) {
-        unawaited(_connect());
+        unawaited(_connectTab(_activeTab));
       }
       return;
     }
-    if (widget.hostOs.isNotEmpty && _remoteOs.isEmpty) {
-      _remoteOs = widget.hostOs.toLowerCase();
+    if (widget.hostOs.isNotEmpty) {
+      for (final tab in _tabs) {
+        if (tab.remoteOs.isEmpty) {
+          tab.remoteOs = widget.hostOs.toLowerCase();
+        }
+      }
     }
     if (widget.isActiveTab &&
         (!oldWidget.isActiveTab ||
-            (widget.hostConnected && !oldWidget.hostConnected)) &&
-        _ws == null &&
-        !_connecting) {
-      unawaited(_connect());
+            (widget.hostConnected && !oldWidget.hostConnected))) {
+      final active = _activeTab;
+      if (active.ws == null && !active.connecting) {
+        unawaited(_connectTab(active));
+      }
     }
   }
 
   @override
   void dispose() {
-    _disconnect();
+    for (final tab in _tabs) {
+      tab.dispose();
+    }
     _cmdCtrl.dispose();
     _cmdFocus.dispose();
-    _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadSnippets() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getStringList(_snippetsPrefsKey);
+      if (saved != null && mounted) {
+        setState(() => _customSnippets = saved);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveSnippets(List<String> list) async {
+    setState(() => _customSnippets = list);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_snippetsPrefsKey, list);
+    } catch (_) {}
+  }
+
+  Future<void> _promptAddSnippet() async {
+    final p = widget.palette;
+    final ctrl = TextEditingController();
+    final cmd = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.panel,
+        title: Text('添加常用命令', style: TextStyle(fontSize: 15, color: p.text)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          style: TextStyle(
+              fontFamily: 'monospace', fontSize: 13.5, color: p.text),
+          decoration: InputDecoration(
+            hintText: '如: journalctl --user -u vibehelper-host -n 40',
+            hintStyle: TextStyle(color: p.muted, fontSize: 12),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (cmd == null || cmd.isEmpty) return;
+    if (!_customSnippets.contains(cmd)) {
+      await _saveSnippets([..._customSnippets, cmd]);
+    }
+  }
+
+  void _addTerminalTab() {
+    if (_tabs.length >= _maxTabs) return;
+    final tab = _TerminalTab(
+      id: _nextTabSeq++,
+      label: '终端 $_nextTabSeq',
+      remoteOs: widget.hostOs.toLowerCase(),
+    );
+    setState(() {
+      _tabs.add(tab);
+      _activeTabIdx = _tabs.length - 1;
+    });
+    if (widget.hostConnected) {
+      unawaited(_connectTab(tab));
+    }
+  }
+
+  void _closeTerminalTab(int idx) {
+    if (_tabs.length <= 1 || idx < 0 || idx >= _tabs.length) return;
+    final removed = _tabs.removeAt(idx);
+    removed.dispose();
+    setState(() {
+      if (_activeTabIdx >= _tabs.length) {
+        _activeTabIdx = _tabs.length - 1;
+      }
+    });
   }
 
   Uri? _buildTerminalWsUri() {
@@ -128,35 +259,37 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
         .replaceAll('\r', '\n');
   }
 
-  void _appendOutput(String text) {
+  void _appendOutput(_TerminalTab tab, String text) {
     final cleaned = _stripAnsi(text);
     if (cleaned.isEmpty || !mounted) return;
     setState(() {
-      var next = _buffer + cleaned;
+      var next = tab.buffer + cleaned;
       if (next.length > _maxBufferChars) {
         next = next.substring(next.length - _maxBufferChars);
       }
-      _buffer = next;
+      tab.buffer = next;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollCtrl.hasClients) return;
-      _scrollCtrl.jumpTo(_scrollCtrl.position.maxScrollExtent);
-    });
+    if (tab == _activeTab) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !tab.scrollCtrl.hasClients) return;
+        tab.scrollCtrl.jumpTo(tab.scrollCtrl.position.maxScrollExtent);
+      });
+    }
   }
 
-  Future<void> _connect() async {
-    if (_connecting) return;
+  Future<void> _connectTab(_TerminalTab tab) async {
+    if (tab.connecting) return;
     final uri = _buildTerminalWsUri();
     if (uri == null) {
-      setState(() => _statusText = 'Host 地址无效');
+      setState(() => tab.statusText = 'Host 地址无效');
       return;
     }
 
-    _disconnect();
+    tab.disconnect();
     setState(() {
-      _connecting = true;
-      _ready = false;
-      _statusText = '正在连接终端...';
+      tab.connecting = true;
+      tab.ready = false;
+      tab.statusText = '正在连接终端...';
     });
 
     try {
@@ -172,56 +305,46 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
             : null,
         customClient: pinnedClient,
       ).timeout(const Duration(seconds: 6));
-      if (!mounted) {
+      if (!mounted || !_tabs.contains(tab)) {
         await ws.close();
         return;
       }
       ws.pingInterval = const Duration(seconds: 10);
-      _ws = ws;
-      _wsSub = ws.listen(
-        _onServerData,
+      tab.ws = ws;
+      tab.wsSub = ws.listen(
+        (raw) => _onServerData(tab, raw),
         onError: (Object err) {
           if (!mounted) return;
           setState(() {
-            _ready = false;
-            _connecting = false;
-            _statusText = '连接异常';
+            tab.ready = false;
+            tab.connecting = false;
+            tab.statusText = '连接异常';
           });
-          _appendOutput('\n[终端连接错误: $err]\n');
-          _ws = null;
+          _appendOutput(tab, '\n[终端连接错误: $err]\n');
+          tab.ws = null;
         },
         onDone: () {
           if (!mounted) return;
           setState(() {
-            _ready = false;
-            _connecting = false;
-            _statusText = '已断开';
+            tab.ready = false;
+            tab.connecting = false;
+            tab.statusText = '已断开';
           });
-          _ws = null;
+          tab.ws = null;
         },
       );
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _connecting = false;
-        _ready = false;
-        _statusText = '连接失败';
+        tab.connecting = false;
+        tab.ready = false;
+        tab.statusText = '连接失败';
       });
-      _appendOutput('\n[无法连接远程终端: $e]\n');
+      _appendOutput(tab, '\n[无法连接远程终端: $e]\n');
     }
   }
 
-  void _disconnect() {
-    unawaited(_wsSub?.cancel());
-    _wsSub = null;
-    final old = _ws;
-    _ws = null;
-    if (old != null) {
-      unawaited(old.close());
-    }
-  }
-
-  void _onServerData(dynamic raw) {
+  void _onServerData(_TerminalTab tab, dynamic raw) {
     if (!mounted || raw is! String) return;
     try {
       final decoded = jsonDecode(raw);
@@ -229,27 +352,27 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
       final type = decoded['type'] as String? ?? '';
       if (type == 'ready') {
         setState(() {
-          _connecting = false;
-          _ready = true;
-          _shellName = (decoded['shell'] as String?) ?? 'shell';
-          _remoteOs = ((decoded['os'] as String?) ?? _remoteOs).toLowerCase();
-          _cwd = (decoded['cwd'] as String?) ?? '';
-          _statusText = '$_shellName · 已连接';
+          tab.connecting = false;
+          tab.ready = true;
+          tab.shellName = (decoded['shell'] as String?) ?? 'shell';
+          tab.remoteOs = ((decoded['os'] as String?) ?? tab.remoteOs).toLowerCase();
+          tab.cwd = (decoded['cwd'] as String?) ?? '';
+          tab.statusText = '${tab.shellName} · 已连接';
         });
       } else if (type == 'output') {
-        _appendOutput((decoded['data'] as String?) ?? '');
+        _appendOutput(tab, (decoded['data'] as String?) ?? '');
       } else if (type == 'exit') {
         final code = decoded['code'];
-        _appendOutput('\n[Shell 已退出 (code=$code)，可点击重开]\n');
-        setState(() => _ready = false);
+        _appendOutput(tab, '\n[Shell 已退出 (code=$code)，可点击重开]\n');
+        setState(() => tab.ready = false);
       } else if (type == 'error') {
-        _appendOutput('\n[错误: ${decoded['message'] ?? 'unknown'}]\n');
+        _appendOutput(tab, '\n[错误: ${decoded['message'] ?? 'unknown'}]\n');
       }
     } catch (_) {}
   }
 
-  void _sendPayload(Map<String, dynamic> payload) {
-    final ws = _ws;
+  void _sendPayload(_TerminalTab tab, Map<String, dynamic> payload) {
+    final ws = tab.ws;
     if (ws == null) return;
     try {
       ws.add(jsonEncode(payload));
@@ -257,39 +380,40 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
   }
 
   Future<void> _sendCommand([String? overrideCmd]) async {
+    final tab = _activeTab;
     final cmd = (overrideCmd ?? _cmdCtrl.text).trimRight();
     if (cmd.isEmpty) return;
 
-    if (_ws == null) {
-      await _connect();
-      if (_ws == null) return;
+    if (tab.ws == null) {
+      await _connectTab(tab);
+      if (tab.ws == null) return;
     }
 
     HapticFeedback.lightImpact();
     if (overrideCmd == null) {
       _cmdCtrl.clear();
     }
-    if (_history.isEmpty || _history.last != cmd) {
-      _history.add(cmd);
-      if (_history.length > 100) {
-        _history.removeAt(0);
+    if (tab.history.isEmpty || tab.history.last != cmd) {
+      tab.history.add(cmd);
+      if (tab.history.length > 100) {
+        tab.history.removeAt(0);
       }
     }
-    _historyIdx = -1;
+    tab.historyIdx = -1;
 
-    final isWin = _remoteOs == 'windows';
-    if (isWin) {
-      _appendOutput('\nPS> $cmd\n');
+    if (tab.remoteOs == 'windows') {
+      _appendOutput(tab, '\nPS> $cmd\n');
     }
-    _sendPayload({'type': 'input', 'data': '$cmd\n'});
+    _sendPayload(tab, {'type': 'input', 'data': '$cmd\n'});
   }
 
   void _stepHistory(int delta) {
-    if (_history.isEmpty) return;
-    var nextIdx = _historyIdx;
+    final tab = _activeTab;
+    if (tab.history.isEmpty) return;
+    var nextIdx = tab.historyIdx;
     if (nextIdx == -1) {
       if (delta < 0) {
-        nextIdx = _history.length - 1;
+        nextIdx = tab.history.length - 1;
       } else {
         return;
       }
@@ -299,14 +423,14 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
 
     if (nextIdx < 0) {
       nextIdx = 0;
-    } else if (nextIdx >= _history.length) {
-      _historyIdx = -1;
+    } else if (nextIdx >= tab.history.length) {
+      tab.historyIdx = -1;
       _cmdCtrl.clear();
       return;
     }
 
-    _historyIdx = nextIdx;
-    final val = _history[nextIdx];
+    tab.historyIdx = nextIdx;
+    final val = tab.history[nextIdx];
     _cmdCtrl.value = TextEditingValue(
       text: val,
       selection: TextSelection.collapsed(offset: val.length),
@@ -316,8 +440,9 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
   @override
   Widget build(BuildContext context) {
     final p = widget.palette;
-    final isWin = _remoteOs == 'windows';
-    final quickCmds = isWin
+    final tab = _activeTab;
+    final isWin = tab.remoteOs == 'windows';
+    final builtinCmds = isWin
         ? const ['dir', 'pwd', 'git status', 'ipconfig']
         : const ['ls -la', 'pwd', 'git status', 'nvidia-smi', 'df -h'];
 
@@ -325,6 +450,104 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
       child: Column(
         children: [
+          // Multi-tab strip + File Manager shortcut
+          SizedBox(
+            height: 34,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                for (int i = 0; i < _tabs.length; i++) ...[
+                  InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () {
+                      setState(() => _activeTabIdx = i);
+                      final target = _tabs[i];
+                      if (widget.hostConnected &&
+                          target.ws == null &&
+                          !target.connecting) {
+                        unawaited(_connectTab(target));
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: i == _activeTabIdx ? p.accent : p.panel,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                            color: i == _activeTabIdx ? p.accent : p.border),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: _tabs[i].ready
+                                  ? (i == _activeTabIdx
+                                      ? Colors.white
+                                      : p.success)
+                                  : p.muted,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            _tabs[i].label,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: i == _activeTabIdx ? Colors.white : p.text,
+                            ),
+                          ),
+                          if (_tabs.length > 1) ...[
+                            const SizedBox(width: 4),
+                            GestureDetector(
+                              onTap: () => _closeTerminalTab(i),
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 13,
+                                color: i == _activeTabIdx
+                                    ? Colors.white70
+                                    : p.muted,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+                if (_tabs.length < _maxTabs)
+                  ActionChip(
+                    avatar: Icon(Icons.add_rounded, size: 14, color: p.accent),
+                    label: const Text('新终端', style: TextStyle(fontSize: 11.5)),
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: p.panel,
+                    side: BorderSide(color: p.border),
+                    onPressed: _addTerminalTab,
+                  ),
+                if (widget.onOpenFiles != null) ...[
+                  const SizedBox(width: 6),
+                  ActionChip(
+                    avatar: Icon(Icons.folder_open_rounded,
+                        size: 14, color: p.accent),
+                    label: const Text('文件', style: TextStyle(fontSize: 11.5)),
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: p.panel,
+                    side: BorderSide(color: p.border),
+                    onPressed: widget.hostConnected
+                        ? () => widget.onOpenFiles!(tab.cwd)
+                        : null,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+
           // Top Status & Actions Bar
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
@@ -339,9 +562,9 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                   width: 8,
                   height: 8,
                   decoration: BoxDecoration(
-                    color: _ready
+                    color: tab.ready
                         ? p.success
-                        : (_connecting ? p.warning : p.danger),
+                        : (tab.connecting ? p.warning : p.danger),
                     shape: BoxShape.circle,
                   ),
                 ),
@@ -351,7 +574,7 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _statusText,
+                        tab.statusText,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -360,9 +583,9 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                           color: p.text,
                         ),
                       ),
-                      if (_cwd.isNotEmpty)
+                      if (tab.cwd.isNotEmpty)
                         Text(
-                          _cwd,
+                          tab.cwd,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -375,26 +598,26 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                   ),
                 ),
                 _topBtn(p, '清屏', Icons.cleaning_services_outlined, () {
-                  setState(() => _buffer = '');
+                  setState(() => tab.buffer = '');
                 }),
                 const SizedBox(width: 4),
                 _topBtn(p, '重开', Icons.restart_alt_rounded, () {
-                  if (_ws != null) {
-                    _sendPayload({'type': 'restart'});
+                  if (tab.ws != null) {
+                    _sendPayload(tab, {'type': 'restart'});
                   } else {
-                    unawaited(_connect());
+                    unawaited(_connectTab(tab));
                   }
                 }),
                 const SizedBox(width: 4),
                 _topBtn(p, '重连', Icons.refresh_rounded, () {
-                  unawaited(_connect());
+                  unawaited(_connectTab(tab));
                 }),
               ],
             ),
           ),
           const SizedBox(height: 6),
 
-          // Quick Command Bar
+          // Quick & Custom Favorite Commands Bar
           SizedBox(
             height: 34,
             child: ListView(
@@ -415,16 +638,49 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                     backgroundColor: p.danger.withValues(alpha: 0.12),
                     side: BorderSide(color: p.danger.withValues(alpha: 0.35)),
                     visualDensity: VisualDensity.compact,
-                    onPressed: _ready
+                    onPressed: tab.ready
                         ? () {
                             HapticFeedback.mediumImpact();
                             _sendPayload(
-                                {'type': 'signal', 'signal': 'SIGINT'});
+                                tab, {'type': 'signal', 'signal': 'SIGINT'});
                           }
                         : null,
                   ),
                 ),
-                for (final cmd in quickCmds)
+                for (final cmd in _customSnippets)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => unawaited(_sendCommand(cmd)),
+                      onLongPress: () => unawaited(
+                        _saveSnippets(
+                          _customSnippets.where((c) => c != cmd).toList(),
+                        ),
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: p.accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                              color: p.accent.withValues(alpha: 0.45)),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          cmd,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: p.accent,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                for (final cmd in builtinCmds)
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ActionChip(
@@ -442,6 +698,15 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                       onPressed: () => unawaited(_sendCommand(cmd)),
                     ),
                   ),
+                ActionChip(
+                  avatar: Icon(Icons.bookmark_add_outlined,
+                      size: 14, color: p.accent),
+                  label: const Text('收藏', style: TextStyle(fontSize: 11.5)),
+                  backgroundColor: p.panel,
+                  side: BorderSide(color: p.border),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => unawaited(_promptAddSnippet()),
+                ),
               ],
             ),
           ),
@@ -460,13 +725,13 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                 ),
               ),
               child: SingleChildScrollView(
-                controller: _scrollCtrl,
+                controller: tab.scrollCtrl,
                 child: SelectableText(
-                  _buffer.isEmpty
-                      ? (_ready
+                  tab.buffer.isEmpty
+                      ? (tab.ready
                           ? '远程 Shell 已就绪，在下方输入命令并发送...'
                           : '点击上方「重连」接入 Host 终端，或直接在下方输入命令发送')
-                      : _buffer,
+                      : tab.buffer,
                   style: const TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 12.5,
@@ -492,14 +757,14 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
                 IconButton(
                   tooltip: '上一条命令',
                   visualDensity: VisualDensity.compact,
-                  onPressed: _history.isNotEmpty ? () => _stepHistory(-1) : null,
+                  onPressed: tab.history.isNotEmpty ? () => _stepHistory(-1) : null,
                   icon: Icon(Icons.keyboard_arrow_up_rounded,
                       size: 20, color: p.muted),
                 ),
                 IconButton(
                   tooltip: '下一条命令',
                   visualDensity: VisualDensity.compact,
-                  onPressed: _history.isNotEmpty ? () => _stepHistory(1) : null,
+                  onPressed: tab.history.isNotEmpty ? () => _stepHistory(1) : null,
                   icon: Icon(Icons.keyboard_arrow_down_rounded,
                       size: 20, color: p.muted),
                 ),
