@@ -1,0 +1,402 @@
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibehelper_client/core/theme.dart';
+import 'package:vibehelper_client/features/mobile/dev_ports_sheet.dart';
+import 'package:vibehelper_client/features/mobile/offline_outbox.dart';
+import 'package:vibehelper_client/features/mobile/prompt_templates.dart';
+import 'package:vibehelper_client/features/mobile/screen_annotate_page.dart';
+import 'package:vibehelper_client/features/terminal/remote_terminal_view.dart';
+import 'package:vibehelper_client/features/terminal/terminal_helpers.dart';
+import 'package:xterm/xterm.dart';
+
+Future<Uint8List> _makeTinyPng(int width, int height) async {
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(
+    recorder,
+    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+  );
+  canvas.drawRect(
+    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    Paint()..color = const Color(0xFF1E293B),
+  );
+  final picture = recorder.endRecording();
+  final image = await picture.toImage(width, height);
+  final bd = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
+  picture.dispose();
+  return bd!.buffer.asUint8List();
+}
+
+void main() {
+  group('OfflineOutboxNotifier', () {
+    setUp(() => SharedPreferences.setMockInitialValues({}));
+
+    test('enqueue, persist, reload, markError, remove, and cap at 30',
+        () async {
+      final notifier = OfflineOutboxNotifier();
+      await notifier.ensureLoaded();
+      expect(notifier.state, isEmpty);
+
+      final first = await notifier.enqueue(
+        text: 'hello offline',
+        targetWindowId: 'win-1',
+        targetWindowTitle: 'Cursor',
+        sessionId: 'sess-1',
+        sessionTitle: 'Main',
+      );
+      expect(notifier.state.length, 1);
+      expect(notifier.state.first.id, first.id);
+
+      await notifier.markError(first.id, 'timeout');
+      expect(notifier.state.first.lastError, 'timeout');
+
+      // Reload from SharedPreferences via a fresh notifier instance.
+      final reloaded = OfflineOutboxNotifier();
+      await reloaded.ensureLoaded();
+      expect(reloaded.state.length, 1);
+      expect(reloaded.state.first.text, 'hello offline');
+      expect(reloaded.state.first.lastError, 'timeout');
+      expect(reloaded.state.first.targetWindowId, 'win-1');
+
+      await reloaded.remove(first.id);
+      expect(reloaded.state, isEmpty);
+
+      // Enqueue 35 items -> capped at 30 keeping the newest items.
+      for (var i = 1; i <= 35; i++) {
+        await reloaded.enqueue(text: 'msg-$i');
+      }
+      expect(reloaded.state.length, 30);
+      expect(reloaded.state.first.text, 'msg-6');
+      expect(reloaded.state.last.text, 'msg-35');
+
+      await reloaded.clearAll();
+      expect(reloaded.state, isEmpty);
+    });
+  });
+
+  group('PromptTemplatesNotifier', () {
+    setUp(() => SharedPreferences.setMockInitialValues({}));
+
+    test('default 5 seeds, add, update, reorder, remove, and resetDefaults',
+        () async {
+      final notifier = PromptTemplatesNotifier();
+      await notifier.ensureLoaded();
+
+      expect(notifier.state.length, 5);
+      expect(
+        notifier.state.map((t) => t.title).toList(),
+        ['跑测试修全绿', '只分析别改', '自查Bug与安全', '精简回复', '提交并推送'],
+      );
+      expect(notifier.state.every((t) => !t.autoSend), isTrue);
+
+      final added = await notifier.addTemplate(
+        title: '自定义审查',
+        content: '检查性能瓶颈',
+        autoSend: true,
+      );
+      expect(notifier.state.length, 6);
+      expect(notifier.state.last.title, '自定义审查');
+      expect(notifier.state.last.autoSend, isTrue);
+
+      await notifier.updateTemplate(
+        added.copyWith(title: '自定义审查2', autoSend: false),
+      );
+      expect(notifier.state.last.title, '自定义审查2');
+      expect(notifier.state.last.autoSend, isFalse);
+
+      // Reorder last item to index 0.
+      await notifier.move(5, 0);
+      expect(notifier.state.first.id, added.id);
+
+      // Verify persistence across a new notifier instance.
+      final reloaded = PromptTemplatesNotifier();
+      await reloaded.ensureLoaded();
+      expect(reloaded.state.length, 6);
+      expect(reloaded.state.first.title, '自定义审查2');
+
+      await reloaded.removeTemplate(added.id);
+      expect(reloaded.state.length, 5);
+
+      await reloaded.resetDefaults();
+      expect(reloaded.state.length, 5);
+      expect(reloaded.state.first.title, '跑测试修全绿');
+    });
+  });
+
+  group('buildDevProxyPreviewUri', () {
+    test('formats proxy path, normalizes subpath, and injects vh_token', () {
+      final root = buildDevProxyPreviewUri(
+        hostHttpBase: 'https://10.0.0.5:8765',
+        hostToken: 'sec-tok',
+        port: 5173,
+      )!;
+      expect(root.scheme, 'https');
+      expect(root.host, '10.0.0.5');
+      expect(root.port, 8765);
+      expect(root.path, '/api/dev-proxy/5173/');
+      expect(root.queryParameters['vh_token'], 'sec-tok');
+
+      final sub = buildDevProxyPreviewUri(
+        hostHttpBase: 'http://127.0.0.1:8765/',
+        hostToken: 'tok',
+        port: 3000,
+        subpath: '/docs/index.html?tab=1',
+      )!;
+      expect(sub.path, '/api/dev-proxy/3000/docs/index.html');
+      expect(sub.queryParameters['tab'], '1');
+      expect(sub.queryParameters['vh_token'], 'tok');
+
+      final noTok = buildDevProxyPreviewUri(
+        hostHttpBase: 'http://127.0.0.1:8765',
+        hostToken: '   ',
+        port: 8080,
+        subpath: 'health',
+      )!;
+      expect(noTok.path, '/api/dev-proxy/8080/health');
+      expect(noTok.queryParameters.containsKey('vh_token'), isFalse);
+
+      final prePrefixed = buildDevProxyPreviewUri(
+        hostHttpBase: 'https://10.0.0.5:8765',
+        hostToken: 'tok',
+        port: 5173,
+        subpath: '/api/dev-proxy/5173/',
+      )!;
+      expect(prePrefixed.path, '/api/dev-proxy/5173/');
+      expect(prePrefixed.queryParameters['vh_token'], 'tok');
+
+      expect(
+        buildDevProxyPreviewUri(
+          hostHttpBase: null,
+          hostToken: 't',
+          port: 3000,
+        ),
+        isNull,
+      );
+      expect(
+        buildDevProxyPreviewUri(
+          hostHttpBase: 'https://host:8765',
+          hostToken: 't',
+          port: 0,
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('extractTerminalTailForAi', () {
+    test('returns empty string for blank terminal', () {
+      final term = Terminal(maxLines: 200);
+      expect(extractTerminalTailForAi(term), isEmpty);
+    });
+
+    test('trims blank lines, respects maxLines, and includes # cwd: header',
+        () {
+      final term = Terminal(maxLines: 500);
+      term.write('\r\n');
+      for (var i = 1; i <= 10; i++) {
+        term.write('line-$i\r\n');
+      }
+      term.write('\r\n\r\n');
+
+      final snippet = extractTerminalTailForAi(
+        term,
+        maxLines: 4,
+        cwd: '/workspace/app',
+      );
+      expect(snippet, startsWith('```text\n'));
+      expect(snippet, endsWith('\n```'));
+      expect(snippet, contains('# cwd: /workspace/app\n'));
+      expect(snippet, contains('line-7\nline-8\nline-9\nline-10'));
+      expect(snippet, isNot(contains('line-6')));
+
+      final withShell = extractTerminalTailForAi(
+        term,
+        maxLines: 2,
+        cwd: '/workspace/app',
+        shell: 'zsh',
+      );
+      expect(withShell, contains('# terminal (zsh) cwd: /workspace/app\n'));
+      expect(withShell, contains('line-9\nline-10'));
+    });
+  });
+
+  group('renderAnnotatedPng', () {
+    test('draws strokes onto 8x8 PNG and returns valid PNG bytes', () async {
+      final source = await _makeTinyPng(8, 8);
+      final out = await renderAnnotatedPng(
+        source,
+        const [
+          AnnotationStroke(
+            tool: AnnotateTool.pen,
+            color: Color(0xFFFF3B30),
+            strokeWidthNorm: 0.1,
+            points: [Offset(0.1, 0.1), Offset(0.5, 0.5), Offset(0.8, 0.2)],
+          ),
+          AnnotationStroke(
+            tool: AnnotateTool.rect,
+            color: Color(0xFF34C759),
+            strokeWidthNorm: 0.1,
+            points: [Offset(0.2, 0.2), Offset(0.8, 0.8)],
+          ),
+          AnnotationStroke(
+            tool: AnnotateTool.oval,
+            color: Color(0xFF32ADE6),
+            strokeWidthNorm: 0.1,
+            points: [Offset(0.1, 0.1), Offset(0.9, 0.9)],
+          ),
+          AnnotationStroke(
+            tool: AnnotateTool.arrow,
+            color: Color(0xFFFF9F0A),
+            strokeWidthNorm: 0.1,
+            points: [Offset(0.1, 0.8), Offset(0.8, 0.1)],
+          ),
+        ],
+      );
+
+      expect(out.length, greaterThan(8));
+      expect(out.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+
+      final codec = await ui.instantiateImageCodec(out);
+      final frame = await codec.getNextFrame();
+      expect(frame.image.width, 8);
+      expect(frame.image.height, 8);
+      frame.image.dispose();
+      codec.dispose();
+    });
+  });
+
+  group('Widget smoke tests', () {
+    setUp(() => SharedPreferences.setMockInitialValues({}));
+
+    testWidgets('OfflineOutboxBanner renders count, actions, and flush button',
+        (tester) async {
+      String? recalledId;
+      String? removedId;
+      var flushed = false;
+      const items = [
+        OfflineOutboxItem(
+          id: 'o1',
+          text: '请检查刚才的报错',
+          targetWindowTitle: 'VSCode',
+          createdAtMs: 1000,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: OfflineOutboxBanner(
+              items: items,
+              connected: true,
+              palette: VibePalette.dark,
+              onRecall: (it) => recalledId = it.id,
+              onRemove: (id) => removedId = id,
+              onFlushNow: () => flushed = true,
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('离线待发 · 1 条，重连后自动发出'), findsOneWidget);
+      expect(find.text('请检查刚才的报错'), findsOneWidget);
+      expect(find.text('立即全部发送'), findsOneWidget);
+
+      await tester.tap(find.text('撤回'));
+      await tester.tap(find.text('删除'));
+      await tester.tap(find.text('立即全部发送'));
+      expect(recalledId, 'o1');
+      expect(removedId, 'o1');
+      expect(flushed, isTrue);
+    });
+
+    testWidgets('ScreenAnnotatePage submits note and PNG result',
+        (tester) async {
+      final png = (await tester.runAsync(() => _makeTinyPng(16, 12)))!;
+      ScreenAnnotateResult? result;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    result =
+                        await Navigator.of(context).push<ScreenAnnotateResult>(
+                      MaterialPageRoute(
+                        builder: (_) => ScreenAnnotatePage(
+                          imageBytes: png,
+                          palette: VibePalette.dark,
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('open'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+
+      expect(find.text('截图标注'), findsOneWidget);
+      expect(find.text('画笔'), findsOneWidget);
+      expect(find.text('框选'), findsOneWidget);
+      expect(find.text('圈选'), findsOneWidget);
+      expect(find.text('箭头'), findsOneWidget);
+
+      await tester.enterText(
+        find.byType(TextField),
+        '把红框处字体调大',
+      );
+      await tester.tap(find.text('发给 AI'));
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+
+      expect(result, isNotNull);
+      expect(result!.promptNote, '把红框处字体调大');
+      expect(result!.pngBytes.sublist(0, 4), [0x89, 0x50, 0x4E, 0x47]);
+    });
+
+    testWidgets('RemoteTerminalView shows 发给AI chip only when callback set',
+        (tester) async {
+      String? sent;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 420,
+              height: 800,
+              child: RemoteTerminalView(
+                wsUrl: 'ws://127.0.0.1:1',
+                token: 't',
+                hostConnected: false,
+                isActiveTab: true,
+                hostOs: 'linux',
+                palette: VibePalette.dark,
+                onSendToAi: (s) => sent = s,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('发给AI'), findsOneWidget);
+      await tester.tap(find.text('发给AI'));
+      await tester.pump();
+      // Empty terminal shows toast instead of calling onSendToAi.
+      expect(sent, isNull);
+      expect(find.text('终端暂无内容可发送'), findsOneWidget);
+    });
+  });
+}

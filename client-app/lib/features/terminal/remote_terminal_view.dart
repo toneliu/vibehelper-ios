@@ -109,6 +109,7 @@ class RemoteTerminalView extends StatefulWidget {
     required this.palette,
     this.onOpenFiles,
     this.openDirRequest,
+    this.onSendToAi,
   });
 
   final String wsUrl;
@@ -122,6 +123,9 @@ class RemoteTerminalView extends StatefulWidget {
 
   /// Parent-driven "open terminal here" requests (see [TerminalOpenRequest]).
   final ValueListenable<TerminalOpenRequest?>? openDirRequest;
+
+  /// Sends selected terminal text or recent output lines to the AI composer.
+  final void Function(String snippet)? onSendToAi;
 
   @override
   State<RemoteTerminalView> createState() => _RemoteTerminalViewState();
@@ -860,6 +864,68 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
     }
   }
 
+  void _sendActiveTerminalToAi({int maxLines = 60, bool preferSelection = true}) {
+    final cb = widget.onSendToAi;
+    if (cb == null) return;
+    final tab = _activeTab;
+    var snippet = '';
+    if (preferSelection) {
+      final sel = tab.controller.selection;
+      if (sel != null) {
+        final selected = tab.terminal.buffer.getText(sel).trim();
+        if (selected.isNotEmpty) {
+          final cleanShell = tab.shellName.trim();
+          final cleanCwd = tab.cwd.trim();
+          final meta = <String>[
+            if (cleanShell.isNotEmpty) 'terminal ($cleanShell)',
+            if (cleanCwd.isNotEmpty) 'cwd: $cleanCwd',
+          ];
+          final header = meta.isEmpty ? '' : '# ${meta.join(' ')}\n';
+          final fence = selected.contains('```') ? '````' : '```';
+          snippet = '${fence}text\n$header$selected\n$fence';
+          tab.controller.clearSelection();
+        }
+      }
+    }
+    if (snippet.isEmpty) {
+      snippet = extractTerminalTailForAi(
+        tab.terminal,
+        maxLines: maxLines,
+        cwd: tab.cwd,
+        shell: tab.shellName,
+      );
+    }
+    if (snippet.isEmpty) {
+      _toast('终端暂无内容可发送');
+      return;
+    }
+    cb(snippet);
+  }
+
+  Future<void> _showSendToAiMenu(BuildContext btnCtx) async {
+    final overlay = Overlay.of(btnCtx).context.findRenderObject() as RenderBox?;
+    final box = btnCtx.findRenderObject() as RenderBox?;
+    if (overlay == null || box == null) return;
+    final pos = RelativeRect.fromRect(
+      Rect.fromPoints(
+        box.localToGlobal(Offset.zero, ancestor: overlay),
+        box.localToGlobal(box.size.bottomRight(Offset.zero), ancestor: overlay),
+      ),
+      Offset.zero & overlay.size,
+    );
+    final lines = await showMenu<int>(
+      context: btnCtx,
+      position: pos,
+      items: const [
+        PopupMenuItem<int>(value: 30, child: Text('截取最近 30 行')),
+        PopupMenuItem<int>(value: 60, child: Text('截取最近 60 行')),
+        PopupMenuItem<int>(value: 120, child: Text('截取最近 120 行')),
+      ],
+    );
+    if (!mounted || lines == null) return;
+    _sendActiveTerminalToAi(maxLines: lines, preferSelection: false);
+  }
+
   // ---------------------------------------------------------------------------
   // UI
   // ---------------------------------------------------------------------------
@@ -1004,6 +1070,51 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
               onPressed: widget.hostConnected
                   ? () => unawaited(_openFilesForActive())
                   : null,
+            ),
+          ],
+          if (widget.onSendToAi != null) ...[
+            const SizedBox(width: 6),
+            Builder(
+              builder: (btnCtx) => Tooltip(
+                message: '发送选中内容或最近输出给 AI（长按可选行数）',
+                child: Material(
+                  color: p.panel,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    side: BorderSide(color: p.border),
+                  ),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => _sendActiveTerminalToAi(),
+                    onLongPress: () => unawaited(_showSendToAiMenu(btnCtx)),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.auto_awesome_rounded,
+                            size: 14,
+                            color: p.accent,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '发给AI',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: p.text,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
         ],

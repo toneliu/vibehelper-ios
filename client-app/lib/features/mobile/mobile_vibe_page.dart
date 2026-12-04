@@ -8,8 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:path_provider/path_provider.dart';
 
-import '../../core/app_build_info.dart';
 import '../../core/app_settings.dart';
 import '../../core/overlay_notifier.dart';
 import '../../core/pinned_http_client.dart';
@@ -29,11 +29,15 @@ import '../update/update_controller.dart';
 import '../windows/window_controller.dart';
 import '../windows/window_selector_panel.dart';
 import 'access_log_sheet.dart';
-import 'host_monitor_card.dart';
-import 'host_security_sheet.dart';
+import 'dev_ports_sheet.dart';
 import 'ide_account_sheet.dart';
-import 'project_sheets.dart';
+import 'mobile_host_tab.dart';
+import 'mobile_mine_tab.dart';
+import 'mobile_session_drawer.dart';
+import 'offline_outbox.dart';
+import 'prompt_templates.dart';
 import 'remote_files_page.dart';
+import 'screen_annotate_page.dart';
 
 /// LingGuang-inspired minimalist 5-tab Android Vibe Coding console.
 ///
@@ -75,6 +79,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   String _lastSyncedDraft = '';
   bool _applyingRemoteDraft = false;
   bool _isSending = false;
+  bool _flushingOutbox = false;
   bool _isInterrupting = false;
   String _lastSentText = '';
   DateTime _lastSentAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -192,6 +197,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           );
     });
     unawaited(_refreshPermissions());
+    unawaited(ref.read(offlineOutboxProvider.notifier).ensureLoaded());
+    unawaited(ref.read(promptTemplatesProvider.notifier).ensureLoaded());
     _syncKeepAlive();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -754,6 +761,41 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       _lastSentAt = _lastLocalEditAt;
       final winState = ref.read(windowControllerProvider);
       final selected = winState.selectedWindow;
+      final connected =
+          ref.read(socketSnapshotProvider).valueOrNull?.isConnected ?? false;
+      final contentNow = ref.read(windowContentProvider);
+      final activeSid =
+          contentNow.selectedSessionId ?? contentNow.content?.activeSessionId;
+      final activeTitle = contentNow.content?.sessions
+              .where((s) => s.id == activeSid)
+              .firstOrNull
+              ?.title ??
+          '';
+
+      // Offline Outbox: persist message locally when disconnected and flush on reconnect.
+      if (!connected) {
+        await ref.read(offlineOutboxProvider.notifier).enqueue(
+              text: text,
+              targetWindowId: winState.selectedWindowId,
+              targetWindowTitle:
+                  selected != null ? '[${selected.app}] ${selected.title}' : '当前焦点窗口',
+              sessionId: activeSid,
+              sessionTitle: activeTitle.isNotEmpty ? activeTitle : null,
+            );
+        if (overrideText == null) {
+          _lastSyncedDraft = '';
+          _applyingRemoteDraft = true;
+          _inputCtrl.clear();
+          _applyingRemoteDraft = false;
+        }
+        if (mounted) {
+          setState(() => _showPlusMenu = false);
+          HapticFeedback.lightImpact();
+          _showTopNotice('当前离线，已加入待发队列（重连后自动发送）');
+        }
+        return;
+      }
+
       final previousText = overrideText == null ? _inputCtrl.text : '';
       if (overrideText == null) {
         _lastSyncedDraft = '';
@@ -962,7 +1004,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   void _onInputChanged(String val) {
     if (_applyingRemoteDraft) return;
     _lastLocalEditAt = DateTime.now();
-    setState(() {});
     _pauseSendTimer?.cancel();
 
     final composing = _inputCtrl.value.composing;
@@ -1724,7 +1765,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                       const SizedBox(height: 10),
                       if (sheetConnSnap.isConnected &&
-                          _sortedIdeApps().any((a) => a.installed)) ...[
+                          sortIdeApps(_ideApps).any((a) => a.installed)) ...[
                         _buildQuickAppStrip(
                           p,
                           sheetSetState: sheetSetState,
@@ -1875,6 +1916,11 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                 !contentCtrl.hasLiveSyncSince(connectedAt)) {
               unawaited(contentCtrl.fetchContent(resetSession: true));
             }
+            Future<void>.delayed(const Duration(milliseconds: 650), () {
+              if (mounted) {
+                unawaited(_flushOfflineOutbox());
+              }
+            });
           });
         }
         if (OverlayNotifier.isOverlaySupported) {
@@ -1941,7 +1987,21 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     return Scaffold(
       key: _scaffoldKey,
       backgroundColor: p.bg,
-      drawer: _buildSessionDrawer(p, contentState, connected, winState),
+      drawer: MobileSessionDrawer(
+        palette: p,
+        contentState: contentState,
+        connected: connected,
+        winState: winState,
+        projects: _projects,
+        defaultProjectRoot: _defaultProjectRoot,
+        selectedProjectFilterId: _selectedProjectFilterId,
+        onSelectProjectFilter: (id) =>
+            setState(() => _selectedProjectFilterId = id),
+        onReloadProjects: _loadProjects,
+        onStartNewSession: () => setState(() => _localQueuedMessages.clear()),
+        onOpenProjectIde: _openProjectIde,
+        onConfirmDeleteProject: _confirmDeleteProject,
+      ),
       body: Container(
         decoration: p.isDark
             ? BoxDecoration(color: p.bg)
@@ -2321,7 +2381,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         ),
                       ),
                       TextButton(
-                        onPressed: () => _openUpdateSheet(p),
+                        onPressed: () => openAppUpdateSheet(context, ref, p),
                         style: TextButton.styleFrom(
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -2342,46 +2402,99 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                 child: IndexedStack(
                   index: _tabIndex,
                   children: [
-                    _buildChatTab(
-                      p: p,
-                      contentState: contentState,
-                      connected: connected,
-                      connPhase: connSnap.phase,
-                      activeHostName: settings.activeHost.name,
-                      winState: winState,
-                      streamState: streamState,
+                    RepaintBoundary(
+                      child: _buildChatTab(
+                        p: p,
+                        contentState: contentState,
+                        connected: connected,
+                        connPhase: connSnap.phase,
+                        activeHostName: settings.activeHost.name,
+                        winState: winState,
+                        streamState: streamState,
+                      ),
                     ),
-                    _buildScreenTab(
-                      p: p,
-                      connected: connected,
-                      contentState: contentState,
-                      streamState: streamState,
-                      hostOs: connSnap.hostInfo?.os ?? '',
+                    RepaintBoundary(
+                      child: _buildScreenTab(
+                        p: p,
+                        connected: connected,
+                        contentState: contentState,
+                        streamState: streamState,
+                        hostOs: connSnap.hostInfo?.os ?? '',
+                      ),
                     ),
-                    RemoteTerminalView(
-                      wsUrl: settings.wsUrl,
-                      token: settings.token,
-                      tlsCertSha256: settings.activeHost.tlsCertSha256,
-                      hostConnected: connected,
-                      isActiveTab: _tabIndex == 2,
-                      hostOs: connSnap.hostInfo?.os ?? '',
-                      palette: p,
-                      onOpenFiles: (cwd) =>
-                          _openRemoteFilesPage(initialPath: cwd),
-                      openDirRequest: _terminalOpenRequest,
+                    RepaintBoundary(
+                      child: RemoteTerminalView(
+                        wsUrl: settings.wsUrl,
+                        token: settings.token,
+                        tlsCertSha256: settings.activeHost.tlsCertSha256,
+                        hostConnected: connected,
+                        isActiveTab: _tabIndex == 2,
+                        hostOs: connSnap.hostInfo?.os ?? '',
+                        palette: p,
+                        onOpenFiles: (cwd) =>
+                            _openRemoteFilesPage(initialPath: cwd),
+                        openDirRequest: _terminalOpenRequest,
+                        onSendToAi: _insertTerminalSnippetIntoChat,
+                      ),
                     ),
-                    _buildHostTab(
-                      p: p,
-                      connected: connected,
-                      settings: settings,
-                      winState: winState,
-                      liveHostInfo: connSnap.hostInfo,
+                    RepaintBoundary(
+                      child: MobileHostTab(
+                        palette: p,
+                        connected: connected,
+                        settings: settings,
+                        winState: winState,
+                        liveHostInfo: connSnap.hostInfo,
+                        isVisible: _tabIndex == 3,
+                        hostProbes: _hostProbes,
+                        probingHosts: _probingHosts,
+                        ideApps: _ideApps,
+                        loadingApps: _loadingApps,
+                        busyIdeId: _busyIdeId,
+                        onProbeAllHosts: _probeAllHosts,
+                        onLoadHostApps: _loadHostApps,
+                        onEditHost: _showEditHostDialog,
+                        onConnectHost: _connectHost,
+                        onOpenRemoteFiles: _openRemoteFilesPage,
+                        onOpenWindowPicker: _openWindowPickerSheet,
+                        onOpenIdeAccount: _openIdeAccountSheet,
+                        onLaunchIde: _launchIde,
+                        onFocusIde: _focusIde,
+                        onSwitchTab: _switchToTab,
+                        onNotice: (msg, {bool isError = false}) =>
+                            _showTopNotice(msg, isError: isError),
+                      ),
                     ),
-                    _buildMineTab(
-                      p: p,
-                      connected: connected,
-                      settings: settings,
-                      connSnap: connSnap,
+                    RepaintBoundary(
+                      child: MobileMineTab(
+                        palette: p,
+                        connected: connected,
+                        settings: settings,
+                        connSnap: connSnap,
+                        notifPermGranted: _notifPermGranted,
+                        overlayPermGranted: _overlayPermGranted,
+                        a11yIslandEnabled: _a11yIslandEnabled,
+                        onPermissionsUpdated: ({
+                          bool? notifPermGranted,
+                          bool? overlayPermGranted,
+                          bool? a11yIslandEnabled,
+                        }) {
+                          setState(() {
+                            if (notifPermGranted != null) {
+                              _notifPermGranted = notifPermGranted;
+                            }
+                            if (overlayPermGranted != null) {
+                              _overlayPermGranted = overlayPermGranted;
+                            }
+                            if (a11yIslandEnabled != null) {
+                              _a11yIslandEnabled = a11yIslandEnabled;
+                            }
+                          });
+                        },
+                        onEditClientName: _showEditClientNameDialog,
+                        onSyncOverlay: _syncActiveOverlay,
+                        onSyncKeepAlive: _syncKeepAlive,
+                        onSwitchTab: _switchToTab,
+                      ),
                     ),
                   ],
                 ),
@@ -2392,944 +2505,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       ),
       bottomNavigationBar:
           (_tabIndex == 1 && _screenImmersive) ? null : _buildBottomNavBar(p),
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Left Drawer: Projects, Grouped Agent Sessions & Model Switcher
-  // ---------------------------------------------------------------------------
-
-  Widget _buildDrawerFilterChip(
-    VibePalette p, {
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-    IconData? icon,
-    Color? iconColor,
-    int? count,
-    bool hasUnread = false,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 6),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: BoxDecoration(
-            color: selected ? p.accent.withValues(alpha: 0.16) : p.panel,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: selected ? p.accent : p.border),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (icon != null) ...[
-                Icon(
-                  icon,
-                  size: 13,
-                  color: selected ? p.accent : (iconColor ?? p.muted),
-                ),
-                const SizedBox(width: 4),
-              ],
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 112),
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected ? p.accent : p.text,
-                  ),
-                ),
-              ),
-              if (count != null) ...[
-                const SizedBox(width: 4),
-                Text(
-                  '$count',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                    color: selected ? p.accent : p.muted,
-                  ),
-                ),
-              ],
-              if (hasUnread) ...[
-                const SizedBox(width: 4),
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: p.danger,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDrawerProjectHeader(
-    VibePalette p, {
-    required ProjectItem? project,
-    required String title,
-    required int count,
-    required bool connected,
-  }) {
-    final canOpenIde = connected && project != null && project.path.isNotEmpty;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 8, 2, 4),
-      child: Row(
-        children: [
-          Icon(
-            project != null
-                ? Icons.folder_rounded
-                : Icons.folder_off_outlined,
-            size: 14,
-            color: project != null ? const Color(0xFFF59E0B) : p.muted,
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              '$title ($count)',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-                color: p.muted,
-              ),
-            ),
-          ),
-          if (canOpenIde)
-            InkWell(
-              borderRadius: BorderRadius.circular(6),
-              onTap: () => unawaited(_openProjectIde(project)),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.open_in_new_rounded, size: 12, color: p.accent),
-                    const SizedBox(width: 3),
-                    Text(
-                      'IDE',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w600,
-                        color: p.accent,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDrawerSessionTile(
-    VibePalette p,
-    AgentSessionItem s,
-    bool selected,
-    List<ProjectItem> mergedProjects,
-    bool connected, {
-    int unreadCount = 0,
-  }) {
-    Future<void> openAssign() async {
-      await showAssignProjectSheet(
-        context,
-        ref,
-        session: s,
-        projects: mergedProjects,
-        defaultRootDir: _defaultProjectRoot,
-        onAssigned: () => unawaited(_loadProjects()),
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 7),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(12),
-        onTap: () {
-          Navigator.of(context).pop();
-          ref
-              .read(windowContentProvider.notifier)
-              .selectSession(s.id, title: s.title);
-        },
-        onLongPress: connected ? () => unawaited(openAssign()) : null,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-          decoration: BoxDecoration(
-            color: selected ? p.accent.withValues(alpha: 0.13) : p.panel,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected
-                  ? p.accent
-                  : (unreadCount > 0
-                      ? p.danger.withValues(alpha: 0.45)
-                      : p.border),
-            ),
-          ),
-          child: Row(
-            children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: p.accent.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  s.agent.toUpperCase(),
-                  style: TextStyle(
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.accent,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      s.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: (selected || unreadCount > 0)
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: p.text,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${s.turnCount} 条消息${s.updatedAt.isNotEmpty ? ' · ${s.updatedAt}' : ''}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 10.5, color: p.muted),
-                    ),
-                  ],
-                ),
-              ),
-              if (unreadCount > 0)
-                Container(
-                  margin: const EdgeInsets.only(right: 4),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 5.5,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: p.danger,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    unreadCount > 99 ? '99+' : '$unreadCount',
-                    style: const TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
-                      height: 1.1,
-                    ),
-                  ),
-                ),
-              if (connected)
-                IconButton(
-                  tooltip: '归类到项目',
-                  onPressed: () => unawaited(openAssign()),
-                  icon: Icon(
-                    Icons.drive_file_move_outlined,
-                    size: 16,
-                    color: p.muted,
-                  ),
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints(minWidth: 28, minHeight: 28),
-                ),
-              if (connected && !s.id.startsWith('cdp:'))
-                IconButton(
-                  tooltip: '删除对话',
-                  onPressed: () => unawaited(
-                    confirmAndDeleteSession(
-                      context,
-                      ref,
-                      session: s,
-                      activeSessionId: selected ? s.id : null,
-                    ).then((deleted) {
-                      if (deleted) {
-                        unawaited(_loadProjects());
-                      }
-                    }),
-                  ),
-                  icon: Icon(
-                    Icons.delete_outline_rounded,
-                    size: 16,
-                    color: p.muted,
-                  ),
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints:
-                      const BoxConstraints(minWidth: 28, minHeight: 28),
-                ),
-              if (selected)
-                Icon(Icons.check_circle_rounded, size: 16, color: p.accent),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  List<Widget> _buildGroupedDrawerItems(
-    VibePalette p, {
-    required List<AgentSessionItem> sessions,
-    required List<ProjectItem> mergedProjects,
-    required String? activeId,
-    required bool connected,
-    required String? effectiveFilterId,
-    Map<String, int> unreadCounts = const <String, int>{},
-  }) {
-    final projectById = {for (final proj in mergedProjects) proj.id: proj};
-    if (effectiveFilterId == null) {
-      final grouped = <String, List<AgentSessionItem>>{};
-      final groupOrder = <String>[];
-      for (final s in sessions) {
-        final key = s.projectId.isNotEmpty ? s.projectId : '__unassigned__';
-        if (!grouped.containsKey(key)) {
-          grouped[key] = <AgentSessionItem>[];
-          if (key != '__unassigned__') {
-            groupOrder.add(key);
-          }
-        }
-        grouped[key]!.add(s);
-      }
-      if (grouped.containsKey('__unassigned__')) {
-        groupOrder.add('__unassigned__');
-      }
-
-      final widgets = <Widget>[];
-      for (final gid in groupOrder) {
-        final items = grouped[gid]!;
-        final proj = gid == '__unassigned__' ? null : projectById[gid];
-        final title = gid == '__unassigned__'
-            ? '未归类对话'
-            : (proj?.name ??
-                (items.first.projectName.isNotEmpty
-                    ? items.first.projectName
-                    : gid));
-        widgets.add(
-          _buildDrawerProjectHeader(
-            p,
-            project: proj,
-            title: title,
-            count: items.length,
-            connected: connected,
-          ),
-        );
-        for (final s in items) {
-          final isSel = s.id == activeId;
-          widgets.add(
-            _buildDrawerSessionTile(
-              p,
-              s,
-              isSel,
-              mergedProjects,
-              connected,
-              unreadCount: isSel ? 0 : (unreadCounts[s.id] ?? 0),
-            ),
-          );
-        }
-      }
-
-      final emptyProjects = mergedProjects
-          .where((proj) => !grouped.containsKey(proj.id))
-          .toList();
-      if (emptyProjects.isNotEmpty) {
-        widgets.add(
-          Padding(
-            padding: const EdgeInsets.fromLTRB(2, 10, 2, 4),
-            child: Text(
-              '其他项目 (${emptyProjects.length})',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-                color: p.muted,
-              ),
-            ),
-          ),
-        );
-        for (final proj in emptyProjects) {
-          widgets.add(
-            Padding(
-              padding: const EdgeInsets.only(bottom: 7),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(12),
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  setState(() => _selectedProjectFilterId = proj.id);
-                },
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-                  decoration: BoxDecoration(
-                    color: p.panel,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: p.border),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.folder_rounded,
-                          size: 17, color: Color(0xFFF59E0B)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              proj.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: p.text,
-                              ),
-                            ),
-                            Text(
-                              '暂无关联对话 · 点击查看或右上打开 IDE',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: p.muted),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (connected && proj.path.isNotEmpty)
-                        IconButton(
-                          tooltip: '在 IDE 打开',
-                          onPressed: () => unawaited(_openProjectIde(proj)),
-                          icon: Icon(Icons.open_in_new_rounded,
-                              size: 15, color: p.accent),
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                              minWidth: 28, minHeight: 28),
-                        ),
-                      if (proj.isCustom && connected)
-                        IconButton(
-                          tooltip: '移除项目记录',
-                          onPressed: () =>
-                              unawaited(_confirmDeleteProject(proj)),
-                          icon: Icon(Icons.delete_outline_rounded,
-                              size: 15, color: p.muted),
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                              minWidth: 28, minHeight: 28),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-        }
-      }
-      return widgets;
-    }
-
-    final filtered = sessions.where((s) {
-      if (effectiveFilterId == '__unassigned__') return s.projectId.isEmpty;
-      return s.projectId == effectiveFilterId;
-    }).toList();
-
-    if (filtered.isEmpty) {
-      return [
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 8),
-          child: Text(
-            connected
-                ? '当前项目暂无历史对话\n可在上方「新建会话」或「IDE 打开」开始工作'
-                : '暂无匹配的历史对话',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12.5, color: p.muted, height: 1.6),
-          ),
-        ),
-      ];
-    }
-
-    return [
-      for (final s in filtered)
-        _buildDrawerSessionTile(
-          p,
-          s,
-          s.id == activeId,
-          mergedProjects,
-          connected,
-          unreadCount: s.id == activeId ? 0 : (unreadCounts[s.id] ?? 0),
-        ),
-    ];
-  }
-
-  Widget _buildSessionDrawer(
-    VibePalette p,
-    WindowContentState contentState,
-    bool connected,
-    WindowListState winState,
-  ) {
-    final content = contentState.content;
-    final sessions = content?.sessions ?? const <AgentSessionItem>[];
-    final activeId = content?.activeSessionId;
-    final blocks = content?.dialogBlocks ?? const <DialogBlockItem>[];
-    final unreadCounts = contentState.unreadCounts;
-
-    final mergedProjects = mergeProjectsWithSessions(_projects, sessions);
-    final sessionCounts = <String, int>{};
-    final unreadByProject = <String, int>{};
-    int unassignedCount = 0;
-    int unassignedUnread = 0;
-    for (final s in sessions) {
-      final isUnread = s.id != activeId && (unreadCounts[s.id] ?? 0) > 0;
-      if (s.projectId.isNotEmpty) {
-        sessionCounts[s.projectId] = (sessionCounts[s.projectId] ?? 0) + 1;
-        if (isUnread) {
-          unreadByProject[s.projectId] =
-              (unreadByProject[s.projectId] ?? 0) + 1;
-        }
-      } else {
-        unassignedCount++;
-        if (isUnread) {
-          unassignedUnread++;
-        }
-      }
-    }
-    String? effectiveFilterId = _selectedProjectFilterId;
-    if (effectiveFilterId != null &&
-        effectiveFilterId != '__unassigned__' &&
-        !mergedProjects.any((proj) => proj.id == effectiveFilterId)) {
-      effectiveFilterId = null;
-    }
-    if (effectiveFilterId == '__unassigned__' && unassignedCount == 0) {
-      effectiveFilterId = null;
-    }
-    final activeProjFilter = effectiveFilterId != null &&
-            effectiveFilterId != '__unassigned__'
-        ? mergedProjects.where((proj) => proj.id == effectiveFilterId).firstOrNull
-        : null;
-
-    String activeModel = content?.activeModel ?? '';
-    if (activeModel.isEmpty) {
-      for (final b in blocks.reversed) {
-        if (b.model.isNotEmpty) {
-          activeModel = b.model;
-          break;
-        }
-      }
-    }
-
-    return Drawer(
-      backgroundColor: p.bg,
-      child: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [p.accent, const Color(0xFF06B6D4)],
-                      ),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(Icons.forum_rounded,
-                        size: 18, color: Colors.white),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '项目与对话历史',
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w700,
-                            color: p.text,
-                          ),
-                        ),
-                        Text(
-                          '按项目归类 · 点击同步宿主机窗口',
-                          style: TextStyle(fontSize: 11, color: p.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '刷新项目与会话',
-                    onPressed: connected
-                        ? () {
-                            unawaited(ref
-                                .read(windowContentProvider.notifier)
-                                .fetchContent());
-                            unawaited(_loadProjects());
-                          }
-                        : null,
-                    icon: Icon(Icons.refresh_rounded, size: 19, color: p.muted),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: connected
-                          ? () {
-                              Navigator.of(context).pop();
-                              HapticFeedback.lightImpact();
-                              setState(() => _localQueuedMessages.clear());
-                              ref
-                                  .read(windowContentProvider.notifier)
-                                  .startNewSession();
-                            }
-                          : null,
-                      icon: const Icon(Icons.add_comment_outlined, size: 15),
-                      label: const Text(
-                        '新建会话',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: p.accent,
-                        foregroundColor: Colors.white,
-                        minimumSize: const Size(0, 38),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 8),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: FilledButton.tonalIcon(
-                      onPressed: connected
-                          ? () => unawaited(
-                                showCreateProjectSheet(
-                                  context,
-                                  ref,
-                                  defaultRootDir: _defaultProjectRoot,
-                                  onCreated: () => unawaited(_loadProjects()),
-                                ),
-                              )
-                          : null,
-                      icon: const Icon(Icons.create_new_folder_outlined,
-                          size: 15),
-                      label: const Text(
-                        '新建项目',
-                        maxLines: 1,
-                        softWrap: false,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 38),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 8),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              OutlinedButton(
-                onPressed: connected
-                    ? () {
-                        Navigator.of(context).pop();
-                        openModelPickerSheet(
-                          context,
-                          ref,
-                          activeModel,
-                          content?.availableModels ?? const <String>[],
-                          winState.selectedWindowId,
-                        );
-                      }
-                    : null,
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 36),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  side: BorderSide(color: p.border),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.auto_awesome_rounded,
-                        size: 15, color: p.accent),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Text(
-                        activeModel.isNotEmpty
-                            ? '当前模型：$activeModel'
-                            : '选择模型',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, color: p.text),
-                      ),
-                    ),
-                    Icon(Icons.expand_more_rounded, size: 16, color: p.muted),
-                  ],
-                ),
-              ),
-              if (mergedProjects.isNotEmpty || unassignedCount > 0) ...[
-                const SizedBox(height: 10),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _buildDrawerFilterChip(
-                        p,
-                        label: '全部',
-                        count: sessions.length,
-                        hasUnread: contentState.totalUnreadSessions > 0,
-                        selected: effectiveFilterId == null,
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          setState(() => _selectedProjectFilterId = null);
-                        },
-                      ),
-                      for (final proj in mergedProjects)
-                        _buildDrawerFilterChip(
-                          p,
-                          label: proj.name,
-                          icon: Icons.folder_rounded,
-                          iconColor: const Color(0xFFF59E0B),
-                          count: sessionCounts[proj.id] ?? proj.sessionCount,
-                          hasUnread: (unreadByProject[proj.id] ?? 0) > 0,
-                          selected: effectiveFilterId == proj.id,
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            setState(
-                                () => _selectedProjectFilterId = proj.id);
-                          },
-                        ),
-                      if (unassignedCount > 0)
-                        _buildDrawerFilterChip(
-                          p,
-                          label: '未归类',
-                          icon: Icons.folder_off_outlined,
-                          count: unassignedCount,
-                          hasUnread: unassignedUnread > 0,
-                          selected: effectiveFilterId == '__unassigned__',
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            setState(() =>
-                                _selectedProjectFilterId = '__unassigned__');
-                          },
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-              if (activeProjFilter != null) ...[
-                const SizedBox(height: 8),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  decoration: BoxDecoration(
-                    color: p.panelAlt,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: p.border),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    activeProjFilter.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: p.text,
-                                    ),
-                                  ),
-                                ),
-                                if (activeProjFilter.isGit) ...[
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 5, vertical: 1),
-                                    decoration: BoxDecoration(
-                                      color:
-                                          p.success.withValues(alpha: 0.14),
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: Text(
-                                      'Git',
-                                      style: TextStyle(
-                                        fontSize: 9.5,
-                                        fontWeight: FontWeight.w700,
-                                        color: p.success,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                            if (activeProjFilter.path.isNotEmpty)
-                              Text(
-                                activeProjFilter.path,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  fontFamily: 'monospace',
-                                  color: p.muted,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (connected && activeProjFilter.path.isNotEmpty)
-                        TextButton.icon(
-                          onPressed: () =>
-                              unawaited(_openProjectIde(activeProjFilter)),
-                          icon: const Icon(Icons.open_in_new_rounded, size: 13),
-                          label: const Text('IDE 打开',
-                              style: TextStyle(fontSize: 11)),
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            minimumSize: const Size(0, 28),
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                        ),
-                      if (activeProjFilter.isCustom && connected)
-                        IconButton(
-                          tooltip: '移除项目记录',
-                          onPressed: () => unawaited(
-                              _confirmDeleteProject(activeProjFilter)),
-                          icon: Icon(Icons.delete_outline_rounded,
-                              size: 16, color: p.muted),
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                              minWidth: 26, minHeight: 26),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-              const SizedBox(height: 10),
-              Divider(height: 1, color: p.border),
-              if (contentState.totalUnreadSessions > 0) ...[
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: p.danger,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        '有 ${contentState.totalUnreadSessions} 个未读对话',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: p.text,
-                        ),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () {
-                        HapticFeedback.selectionClick();
-                        ref
-                            .read(windowContentProvider.notifier)
-                            .markAllSessionsRead();
-                      },
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        minimumSize: const Size(0, 26),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      child: const Text(
-                        '全部已读',
-                        style: TextStyle(fontSize: 11.5),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-              const SizedBox(height: 8),
-              Expanded(
-                child: (sessions.isEmpty && mergedProjects.isEmpty)
-                    ? Center(
-                        child: Text(
-                          connected
-                              ? '未读取到历史会话\n点击右上角切换目标 AI IDE 窗口后刷新'
-                              : '请先在「主机」页连接 PC / 服务器',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                              fontSize: 12.5, color: p.muted, height: 1.6),
-                        ),
-                      )
-                    : ListView(
-                        children: _buildGroupedDrawerItems(
-                          p,
-                          sessions: sessions,
-                          mergedProjects: mergedProjects,
-                          activeId: activeId,
-                          connected: connected,
-                          effectiveFilterId: effectiveFilterId,
-                          unreadCounts: unreadCounts,
-                        ),
-                      ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 
@@ -3607,68 +2782,100 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
         // Live Agent status strip when working (sole Stop button lives in composer)
         if (connected && content != null && content.agentStatus == 'working')
-          Container(
-            key: const ValueKey('vh_interrupt_bar'),
-            margin: const EdgeInsets.fromLTRB(16, 2, 16, 4),
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-            decoration: BoxDecoration(
-              color: p.accent.withValues(alpha: 0.09),
-              borderRadius: BorderRadius.circular(11),
-              border: Border.all(color: p.accent.withValues(alpha: 0.30)),
-            ),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
-                    color: p.accent,
-                  ),
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _inputCtrl,
+            builder: (ctx, inputVal, _) {
+              final hasDraftText = inputVal.text.trim().isNotEmpty;
+              return Container(
+                key: const ValueKey('vh_interrupt_bar'),
+                margin: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                decoration: BoxDecoration(
+                  color: p.accent.withValues(alpha: 0.09),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: p.accent.withValues(alpha: 0.30)),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    content.pendingApprovalText.isNotEmpty
-                        ? content.pendingApprovalText
-                        : (_inputCtrl.text.trim().isNotEmpty
-                            ? 'Agent 运行中，可点击右侧打断并发送'
-                            : 'Agent 正在思考与执行…'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 11.5, color: p.accent),
-                  ),
-                ),
-                if (_inputCtrl.text.trim().isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () => unawaited(
-                      _interruptAndSteer(_inputCtrl.text, clearComposer: true),
-                    ),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 9, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: p.warning.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(8),
-                        border:
-                            Border.all(color: p.warning.withValues(alpha: 0.55)),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: p.accent,
                       ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
                       child: Text(
-                        '打断并发送',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: p.warning,
+                        content.pendingApprovalText.isNotEmpty
+                            ? content.pendingApprovalText
+                            : (hasDraftText
+                                ? 'Agent 运行中，可点击右侧打断并发送'
+                                : 'Agent 正在思考与执行…'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, color: p.accent),
+                      ),
+                    ),
+                    if (hasDraftText) ...[
+                      const SizedBox(width: 8),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () => unawaited(
+                          _interruptAndSteer(inputVal.text, clearComposer: true),
+                        ),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 9, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: p.warning.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: p.warning.withValues(alpha: 0.55),
+                            ),
+                          ),
+                          child: Text(
+                            '打断并发送',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: p.warning,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
+                    ],
+                  ],
+                ),
+              );
+            },
           ),
+
+        // Offline Outbox queue banner (persistent while waiting for reconnect)
+        Consumer(
+          builder: (ctx, ref, _) {
+            final outbox = ref.watch(offlineOutboxProvider);
+            if (outbox.isEmpty) return const SizedBox.shrink();
+            return OfflineOutboxBanner(
+              items: outbox,
+              connected: connected,
+              palette: p,
+              onRecall: (item) {
+                final recalled = _inputCtrl.text.trim().isEmpty
+                    ? item.text
+                    : '${_inputCtrl.text.trimRight()}\n${item.text}';
+                _insertDraft(recalled);
+                unawaited(ref.read(offlineOutboxProvider.notifier).remove(item.id));
+              },
+              onRemove: (id) => unawaited(
+                ref.read(offlineOutboxProvider.notifier).remove(id),
+              ),
+              onFlushNow: connected ? () => unawaited(_flushOfflineOutbox()) : null,
+            );
+          },
+        ),
 
         // Pasted pending images / files awaiting Send
         if (_pendingAttachments.isNotEmpty)
@@ -4176,6 +3383,32 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       }
                     : null,
               ),
+              const SizedBox(width: 7),
+              primaryTile(
+                icon: Icons.language_rounded,
+                label: '端口预览',
+                tintColor: p.accent,
+                onTap: connected
+                    ? () {
+                        setState(() => _showPlusMenu = false);
+                        final settings = ref.read(settingsProvider);
+                        final base = httpBaseFromWsUrl(settings.wsUrl);
+                        if (base == null) {
+                          _showTopNotice('当前主机地址无效', isError: true);
+                          return;
+                        }
+                        unawaited(
+                          showDevPortsSheet(
+                            context: context,
+                            hostHttpBase: base,
+                            hostToken: settings.token,
+                            tlsCertSha256: settings.activeHost.tlsCertSha256,
+                            palette: p,
+                          ),
+                        );
+                      }
+                    : null,
+              ),
             ],
           ),
           const SizedBox(height: 9),
@@ -4204,6 +3437,29 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
               slashChip(
                 '/grill-me',
                 connected ? () => _insertDraft('/grill-me ') : null,
+              ),
+              for (final tpl in ref.watch(promptTemplatesProvider))
+                slashChip(
+                  tpl.title,
+                  () => tpl.autoSend
+                      ? unawaited(_sendText(overrideText: tpl.content))
+                      : _insertDraft(tpl.content),
+                ),
+              slashChip(
+                '+ 管理指令',
+                () {
+                  setState(() => _showPlusMenu = false);
+                  unawaited(
+                    showPromptTemplatesSheet(
+                      context,
+                      ref,
+                      palette: p,
+                      onTrigger: (tpl) => tpl.autoSend
+                          ? unawaited(_sendText(overrideText: tpl.content))
+                          : _insertDraft(tpl.content),
+                    ),
+                  );
+                },
               ),
             ],
           ),
@@ -4438,175 +3694,184 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     RemoteStreamState streamState, {
     bool isWorking = false,
   }) {
-    final hasText = _inputCtrl.text.trim().isNotEmpty;
-    final canSend = hasText || _pendingAttachments.isNotEmpty;
-    final showStop = connected && !canSend && isWorking;
     final micOn = streamState.audioBridgeActive;
 
-    return Padding(
-      key: const ValueKey('vh_floating_composer'),
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-        decoration: BoxDecoration(
-          color: p.panel,
-          borderRadius: BorderRadius.circular(30),
-          border: Border.all(
-            color: _holdingMic || micOn
-                ? p.danger.withValues(alpha: 0.6)
-                : p.border,
-          ),
-          boxShadow: p.isDark
-              ? null
-              : [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.06),
-                    blurRadius: 18,
-                    offset: const Offset(0, 4),
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _inputCtrl,
+      builder: (ctx, inputVal, _) {
+        final hasText = inputVal.text.trim().isNotEmpty;
+        final canSend = hasText || _pendingAttachments.isNotEmpty;
+        final canSubmit = connected ? canSend : hasText;
+        final showStop = connected && !canSend && isWorking;
+
+        return Padding(
+          key: const ValueKey('vh_floating_composer'),
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            decoration: BoxDecoration(
+              color: p.panel,
+              borderRadius: BorderRadius.circular(30),
+              border: Border.all(
+                color: _holdingMic || micOn
+                    ? p.danger.withValues(alpha: 0.6)
+                    : p.border,
+              ),
+              boxShadow: p.isDark
+                  ? null
+                  : [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.06),
+                        blurRadius: 18,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                // Left `+` tools toggle
+                IconButton(
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _showPlusMenu = !_showPlusMenu);
+                  },
+                  icon: AnimatedRotation(
+                    turns: _showPlusMenu ? 0.125 : 0,
+                    duration: const Duration(milliseconds: 180),
+                    child: Icon(Icons.add_rounded, size: 25, color: p.text),
                   ),
-                ],
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            // Left `+` tools toggle
-            IconButton(
-              onPressed: () {
-                HapticFeedback.selectionClick();
-                setState(() => _showPlusMenu = !_showPlusMenu);
-              },
-              icon: AnimatedRotation(
-                turns: _showPlusMenu ? 0.125 : 0,
-                duration: const Duration(milliseconds: 180),
-                child: Icon(Icons.add_rounded, size: 25, color: p.text),
-              ),
-              tooltip: '快捷指令与附件',
-            ),
-
-            // Input TextField ("问一问或按住说话")
-            Expanded(
-              child: TextField(
-                controller: _inputCtrl,
-                focusNode: _inputFocus,
-                enabled: true,
-                minLines: 1,
-                maxLines: 4,
-                textInputAction: TextInputAction.send,
-                onChanged: _onInputChanged,
-                onSubmitted: connected ? (_) => _sendText() : null,
-                style: TextStyle(fontSize: 15, color: p.text),
-                decoration: InputDecoration(
-                  hintText: _holdingMic
-                      ? '正在长按说话，松开结束...'
-                      : (connected ? '问一问或按住说话' : '未连接 Host，可先切换「主机」'),
-                  hintStyle: TextStyle(fontSize: 15, color: p.muted),
-                  filled: false,
-                  fillColor: Colors.transparent,
-                  hoverColor: Colors.transparent,
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  isDense: true,
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
+                  tooltip: '快捷指令与附件',
                 ),
-              ),
-            ),
 
-            // Keyboard dismiss button (shown on iOS / mobile when soft keyboard or focus is active)
-            if (_inputFocus.hasFocus ||
-                MediaQuery.of(context).viewInsets.bottom > 0)
-              IconButton(
-                onPressed: () {
-                  HapticFeedback.selectionClick();
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  setState(() {});
-                },
-                icon: Icon(
-                  Icons.keyboard_hide_rounded,
-                  size: 20,
-                  color: p.muted,
+                // Input TextField ("问一问或按住说话")
+                Expanded(
+                  child: TextField(
+                    controller: _inputCtrl,
+                    focusNode: _inputFocus,
+                    enabled: true,
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.send,
+                    onChanged: _onInputChanged,
+                    onSubmitted: (_) => _sendText(),
+                    style: TextStyle(fontSize: 15, color: p.text),
+                    decoration: InputDecoration(
+                      hintText: _holdingMic
+                          ? '正在长按说话，松开结束...'
+                          : (connected ? '问一问或按住说话' : '离线可先输入，点右侧加入待发队列'),
+                      hintStyle: TextStyle(fontSize: 15, color: p.muted),
+                      filled: false,
+                      fillColor: Colors.transparent,
+                      hoverColor: Colors.transparent,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 4, vertical: 9),
+                    ),
+                  ),
                 ),
-                tooltip: '收起键盘',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints:
-                    const BoxConstraints(minWidth: 32, minHeight: 32),
-              ),
 
-            // Mic Button: Tap toggles continuous virtual mic, Long Press holds-to-talk
-            GestureDetector(
-              onTap: connected
-                  ? () {
-                      HapticFeedback.lightImpact();
-                      unawaited(
-                        ref
-                            .read(remoteStreamProvider.notifier)
-                            .toggleAudioBridge(),
-                      );
-                    }
-                  : null,
-              onLongPressStart: connected ? (_) => _onMicHoldStart() : null,
-              onLongPressEnd: connected ? (_) => _onMicHoldEnd() : null,
-              onLongPressCancel: _onMicHoldEnd,
-              child: Container(
-                width: 38,
-                height: 38,
-                margin: const EdgeInsets.symmetric(horizontal: 3),
-                decoration: BoxDecoration(
-                  color: micOn || _holdingMic
-                      ? p.danger.withValues(alpha: 0.16)
-                      : Colors.transparent,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  micOn ? Icons.graphic_eq_rounded : Icons.mic_none_rounded,
-                  size: 22,
-                  color: micOn || _holdingMic
-                      ? p.danger
-                      : (connected ? p.text : p.muted),
-                ),
-              ),
-            ),
+                // Keyboard dismiss button (shown on iOS / mobile when soft keyboard or focus is active)
+                if (_inputFocus.hasFocus ||
+                    MediaQuery.of(context).viewInsets.bottom > 0)
+                  IconButton(
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      FocusManager.instance.primaryFocus?.unfocus();
+                      setState(() {});
+                    },
+                    icon: Icon(
+                      Icons.keyboard_hide_rounded,
+                      size: 20,
+                      color: p.muted,
+                    ),
+                    tooltip: '收起键盘',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                  ),
 
-            // Right Circular Action: Send (when text/attachments) | Stop (when working) | Switch to 控屏
-            InkWell(
-              borderRadius: BorderRadius.circular(999),
-              onTap: canSend
-                  ? (connected ? () => _sendText() : null)
-                  : showStop
-                      ? () =>
-                          _interruptCurrentAgent(pullLastPromptForEdit: true)
-                      : () {
+                // Mic Button: Tap toggles continuous virtual mic, Long Press holds-to-talk
+                GestureDetector(
+                  onTap: connected
+                      ? () {
                           HapticFeedback.lightImpact();
-                          _switchToTab(1);
-                        },
-              child: Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: canSend
-                      ? (connected ? p.accent : p.muted)
-                      : (showStop ? p.danger : p.panelAlt),
-                  shape: BoxShape.circle,
-                  border: (canSend || showStop)
-                      ? null
-                      : Border.all(color: p.border),
+                          unawaited(
+                            ref
+                                .read(remoteStreamProvider.notifier)
+                                .toggleAudioBridge(),
+                          );
+                        }
+                      : null,
+                  onLongPressStart: connected ? (_) => _onMicHoldStart() : null,
+                  onLongPressEnd: connected ? (_) => _onMicHoldEnd() : null,
+                  onLongPressCancel: _onMicHoldEnd,
+                  child: Container(
+                    width: 38,
+                    height: 38,
+                    margin: const EdgeInsets.symmetric(horizontal: 3),
+                    decoration: BoxDecoration(
+                      color: micOn || _holdingMic
+                          ? p.danger.withValues(alpha: 0.16)
+                          : Colors.transparent,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      micOn ? Icons.graphic_eq_rounded : Icons.mic_none_rounded,
+                      size: 22,
+                      color: micOn || _holdingMic
+                          ? p.danger
+                          : (connected ? p.text : p.muted),
+                    ),
+                  ),
                 ),
-                child: Icon(
-                  canSend
-                      ? Icons.arrow_upward_rounded
-                      : (showStop
-                          ? Icons.stop_rounded
-                          : Icons.visibility_outlined),
-                  size: 20,
-                  color: (canSend || showStop) ? Colors.white : p.text,
+
+                // Right Circular Action: Send (online) | Offline Queue (offline+text) | Stop | Screen
+                InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: canSubmit
+                      ? () => _sendText()
+                      : showStop
+                          ? () => _interruptCurrentAgent(
+                              pullLastPromptForEdit: true)
+                          : () {
+                              HapticFeedback.lightImpact();
+                              _switchToTab(1);
+                            },
+                  child: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: canSubmit
+                          ? (connected ? p.accent : p.warning)
+                          : (showStop ? p.danger : p.panelAlt),
+                      shape: BoxShape.circle,
+                      border: (canSubmit || showStop)
+                          ? null
+                          : Border.all(color: p.border),
+                    ),
+                    child: Icon(
+                      canSubmit
+                          ? (connected
+                              ? Icons.arrow_upward_rounded
+                              : Icons.schedule_send_rounded)
+                          : (showStop
+                              ? Icons.stop_rounded
+                              : Icons.visibility_outlined),
+                      size: 20,
+                      color: (canSubmit || showStop) ? Colors.white : p.text,
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -4849,6 +4114,145 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       // Non-fatal; multi-monitor switcher simply stays hidden if endpoint unavailable.
     } finally {
       client.close(force: true);
+    }
+  }
+
+  /// Flush persisted offline messages in order once WebSocket reconnects.
+  Future<void> _flushOfflineOutbox() async {
+    if (_flushingOutbox) return;
+    final items = List<OfflineOutboxItem>.from(ref.read(offlineOutboxProvider));
+    if (items.isEmpty) return;
+    _flushingOutbox = true;
+    int sentCount = 0;
+    try {
+      for (final item in items) {
+        if (!mounted) break;
+        final isConn =
+            ref.read(socketSnapshotProvider).valueOrNull?.isConnected ?? false;
+        if (!isConn) break;
+        final res = await ref.read(hostActionProvider).injectText(
+              text: item.text,
+              targetWindowId: item.targetWindowId,
+              targetWindowTitle: item.targetWindowTitle ?? '当前焦点窗口',
+              sessionId: item.sessionId,
+              sessionTitle: item.sessionTitle,
+              source: 'offline_outbox',
+              autoEnter: true,
+            );
+        if (!mounted) break;
+        if (res != null && res.ok) {
+          await ref.read(offlineOutboxProvider.notifier).remove(item.id);
+          sentCount++;
+        } else {
+          final err = ref.read(hostActionProvider).lastInjectError ?? '发送失败';
+          await ref.read(offlineOutboxProvider.notifier).markError(item.id, err);
+          break;
+        }
+      }
+      if (mounted && sentCount > 0) {
+        _showTopNotice('已自动发送 $sentCount 条离线待发消息');
+        unawaited(ref.read(windowContentProvider.notifier).fetchContent());
+      }
+    } finally {
+      _flushingOutbox = false;
+    }
+  }
+
+  /// Insert a terminal log/selection snippet into the chat composer and switch to Chat.
+  void _insertTerminalSnippetIntoChat(String snippet) {
+    if (snippet.trim().isEmpty) return;
+    final cur = _inputCtrl.text.trimRight();
+    final next = cur.isEmpty ? '$snippet\n' : '$cur\n\n$snippet\n';
+    _inputCtrl.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _switchToTab(0);
+    _showTopNotice('已截取终端内容到对话输入框');
+  }
+
+  /// Capture current host window/screen in HD, open annotation canvas, and attach to Chat.
+  Future<void> _captureAndAnnotateForAi() async {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    final streamState = ref.read(remoteStreamProvider);
+    final contentState = ref.read(windowContentProvider);
+    final winState = ref.read(windowControllerProvider);
+    final p = VibeTheme.paletteOf(context);
+
+    Uint8List? rawBytes;
+    if (base != null && base.isNotEmpty) {
+      rawBytes = await fetchHostScreenCapture(
+        hostHttpBase: base,
+        hostToken: settings.token,
+        tlsCertSha256: settings.activeHost.tlsCertSha256,
+        mode: streamState.mode == 'screen' ? 'screen' : 'window',
+        targetWindowId: winState.selectedWindowId,
+        monitorIndex: streamState.monitorIndex,
+      );
+    }
+    rawBytes ??= streamState.liveFrameBytes ?? contentState.snapshotBytes;
+    if (!mounted) return;
+    if (rawBytes == null || rawBytes.isEmpty) {
+      _showTopNotice('暂无可标注的画面，请先开启实时画面或刷新快照', isError: true);
+      return;
+    }
+
+    final result = await Navigator.of(context).push<ScreenAnnotateResult>(
+      MaterialPageRoute<ScreenAnnotateResult>(
+        builder: (_) => ScreenAnnotatePage(
+          imageBytes: rawBytes!,
+          palette: p,
+        ),
+      ),
+    );
+    if (!mounted || result == null) return;
+
+    try {
+      final tmpDir = await getTemporaryDirectory();
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final outPath = '${tmpDir.path}/vh_annot_$ts.png';
+      await File(outPath).writeAsBytes(result.pngBytes, flush: true);
+
+      final filename = 'screen_annot_$ts.png';
+      final up = await ref.read(hostActionProvider).uploadFileToDialog(
+            filePath: outPath,
+            filename: filename,
+            targetWindowId: winState.selectedWindowId,
+            autoPaste: true,
+            autoEnter: false,
+          );
+      if (!mounted) return;
+      if (up.ok) {
+        setState(() {
+          _pendingAttachments.add(
+            _PendingAttachment(
+              localPath: outPath,
+              filename: up.filename.isNotEmpty ? up.filename : filename,
+              kind: 'image',
+            ),
+          );
+        });
+      } else {
+        _showTopNotice(up.message ?? '上传标注图片失败', isError: true);
+        return;
+      }
+
+      final note = result.promptNote.trim();
+      if (note.isNotEmpty) {
+        final cur = _inputCtrl.text.trimRight();
+        final next = cur.isEmpty ? note : '$cur\n$note';
+        _inputCtrl.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: next.length),
+        );
+      }
+      _switchToTab(0);
+      _showTopNotice('标注截图已附带到当前会话');
+    } catch (e) {
+      if (mounted) {
+        _showTopNotice('保存或上传标注截图失败: $e', isError: true);
+      }
     }
   }
 
@@ -5514,6 +4918,19 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       },
                     ),
                     ListTile(
+                      leading: Icon(Icons.draw_rounded, color: p.accent),
+                      title: Text('截图标注发给 AI',
+                          style: TextStyle(color: p.text, fontSize: 14)),
+                      subtitle: Text('定格当前高清画面，画框圈选后作为附件发给 AI',
+                          style: TextStyle(color: p.muted, fontSize: 11.5)),
+                      onTap: connected
+                          ? () {
+                              Navigator.of(sheetCtx).pop();
+                              unawaited(_captureAndAnnotateForAi());
+                            }
+                          : null,
+                    ),
+                    ListTile(
                       leading: Icon(Icons.desktop_windows_rounded, color: p.accent),
                       title: Text('切换目标窗口',
                           style: TextStyle(color: p.text, fontSize: 14)),
@@ -5771,6 +5188,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             );
                           }
                         },
+                      ),
+                      const SizedBox(width: 6),
+                      _screenPill(
+                        p: p,
+                        label: '标注发AI',
+                        active: false,
+                        icon: Icons.draw_rounded,
+                        textColor: p.accent,
+                        onTap: connected
+                            ? () => unawaited(_captureAndAnnotateForAi())
+                            : null,
                       ),
                       const SizedBox(width: 6),
                       _screenPill(
@@ -6409,582 +5837,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     );
   }
 
-  // ---------------------------------------------------------------------------
-  // Tab 2: 主机 (Multi-Host Live Health Dashboard + AI IDE CDP Launcher)
-  // ---------------------------------------------------------------------------
-
-  Widget _buildHostTab({
-    required VibePalette p,
-    required bool connected,
-    required AppSettings settings,
-    required WindowListState winState,
-    HostInfo? liveHostInfo,
-  }) {
-    final winCtrl = ref.read(windowControllerProvider.notifier);
-
-    return RefreshIndicator(
-      onRefresh: () async {
-        await _probeAllHosts();
-        if (connected) {
-          await _loadHostApps();
-          await winCtrl.refresh();
-        }
-      },
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
-        children: [
-          // Section 1: Multi-Host Dashboard Header
-          Row(
-            children: [
-              Icon(Icons.dns_rounded, size: 18, color: p.accent),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  '多主机实时监测',
-                  style: TextStyle(
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.text,
-                  ),
-                ),
-              ),
-              TextButton.icon(
-                onPressed: _probingHosts ? null : _probeAllHosts,
-                icon: _probingHosts
-                    ? const SizedBox(
-                        width: 13,
-                        height: 13,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh_rounded, size: 16),
-                label: const Text('探测', style: TextStyle(fontSize: 12)),
-              ),
-              FilledButton.icon(
-                onPressed: () => _showEditHostDialog(),
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('新增', style: TextStyle(fontSize: 12)),
-                style: FilledButton.styleFrom(
-                  backgroundColor: p.accent,
-                  foregroundColor: Colors.white,
-                  visualDensity: VisualDensity.compact,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          for (final profile in settings.hostProfiles) ...[
-            _buildHostHealthCard(
-              p: p,
-              profile: profile,
-              isActive: profile.id == settings.activeHostId,
-              connected: connected && profile.id == settings.activeHostId,
-              probe: _hostProbes[profile.id],
-              liveHostInfo: connected && profile.id == settings.activeHostId
-                  ? liveHostInfo
-                  : null,
-              canDelete: settings.hostProfiles.length > 1,
-            ),
-            const SizedBox(height: 10),
-          ],
-
-          // Host Resource Monitor, Live Logs & Remote Files
-          HostMonitorCard(
-            hostHttpBase: httpBaseFromWsUrl(settings.wsUrl),
-            hostToken: settings.token,
-            tlsCertSha256: settings.activeHost.tlsCertSha256,
-            connected: connected,
-            palette: p,
-            onOpenFiles: () => _openRemoteFilesPage(),
-            isVisible: _tabIndex == 3,
-          ),
-          const SizedBox(height: 10),
-
-          // Host Security & Device Pairing Card
-          InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () {
-              if (!connected) {
-                _showTopNotice('请先连接到目标宿主机再管理安全配置', isError: true);
-                return;
-              }
-              final active = settings.activeHost;
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => HostSecurityPage(
-                    hostName: active.name.trim().isNotEmpty
-                        ? active.name.trim()
-                        : inferHostLabel(active.wsUrl),
-                  ),
-                ),
-              );
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              decoration: BoxDecoration(
-                color: p.panel,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: p.border),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: p.success.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(Icons.verified_user_rounded,
-                        size: 20, color: p.success),
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '主机安全、配对码与 TLS 加密',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w700,
-                            color: p.text,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '生成 6 位配对码、设置主密码、开关 HTTPS/WSS、吊销设备',
-                          style: TextStyle(fontSize: 11.5, color: p.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Icon(Icons.chevron_right_rounded, color: p.muted),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Security & Audit Log Card
-          InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () {
-              final active = settings.activeHost;
-              final base = httpBaseFromWsUrl(active.wsUrl);
-              if (base == null) {
-                _showTopNotice('当前主机地址无效，无法读取访问日志', isError: true);
-                return;
-              }
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => AccessLogPage(
-                    hostHttpBase: base,
-                    hostToken: active.token,
-                    tlsCertSha256: active.tlsCertSha256,
-                    hostName: active.name.trim().isNotEmpty
-                        ? active.name.trim()
-                        : inferHostLabel(active.wsUrl),
-                  ),
-                ),
-              );
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              decoration: BoxDecoration(
-                color: p.panel,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: p.border),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: p.accent.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(Icons.policy_rounded,
-                        size: 20, color: p.accent),
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'IP 访问与终端审计日志',
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w700,
-                            color: p.text,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '查看所有连接过宿主机的 IP、语音/注入、终端命令与异常访问',
-                          style: TextStyle(fontSize: 11.5, color: p.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Icon(Icons.chevron_right_rounded, color: p.muted),
-                ],
-              ),
-            ),
-          ),
-
-          const SizedBox(height: 10),
-
-          // Section 2: AI IDE CDP Launcher & Switcher
-          Row(
-            children: [
-              Icon(Icons.rocket_launch_rounded, size: 18, color: p.accent),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  'AI IDE 启动与切换 (CDP 零抢焦)',
-                  style: TextStyle(
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.text,
-                  ),
-                ),
-              ),
-              IconButton(
-                tooltip: '刷新 IDE 列表',
-                onPressed: connected && !_loadingApps ? _loadHostApps : null,
-                icon: _loadingApps
-                    ? const SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Icon(Icons.refresh_rounded, size: 18, color: p.muted),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          if (!connected)
-            _emptyHintCard(p, '连接任意主机后，自动扫描并支持一键启动 Antigravity / ChatGPT / Claude / VS Code / Cursor / WorkBuddy')
-          else if (_ideApps.isEmpty)
-            _emptyHintCard(p, _loadingApps ? '正在扫描宿主机已安装的 AI 应用...' : '点击右上角刷新扫描宿主机 AI 应用')
-          else
-            for (final app in _sortedIdeApps()) ...[
-              _buildIdeAppCard(p, app),
-              const SizedBox(height: 8),
-            ],
-
-          const SizedBox(height: 10),
-
-          // Section 3: Target Window Quick Lock
-          Row(
-            children: [
-              Icon(Icons.desktop_windows_rounded, size: 18, color: p.accent),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  '目标窗口锁定 (${winState.windows.length})',
-                  style: TextStyle(
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.text,
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: connected ? _openWindowPickerSheet : null,
-                child: const Text('展开全部', style: TextStyle(fontSize: 12)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          if (!connected)
-            _emptyHintCard(p, '连接主机后可在此选择注入目标窗口')
-          else if (winState.windows.isEmpty)
-            _emptyHintCard(p, '暂未发现窗口，可点击顶部「焦点窗口」或下拉刷新')
-          else
-            for (final w in winState.windows.take(6)) ...[
-              InkWell(
-                borderRadius: BorderRadius.circular(13),
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  winCtrl.selectWindow(w.id);
-                  unawaited(ref
-                      .read(windowContentProvider.notifier)
-                      .fetchContent(resetSession: true));
-                  _switchToTab(0);
-                },
-                child: Container(
-                  margin: const EdgeInsets.only(bottom: 7),
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: w.id == winState.selectedWindowId
-                        ? p.accent.withValues(alpha: 0.12)
-                        : p.panel,
-                    borderRadius: BorderRadius.circular(13),
-                    border: Border.all(
-                      color: w.id == winState.selectedWindowId
-                          ? p.accent
-                          : p.border,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: p.panelAlt,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          w.app,
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            color: p.accent,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          w.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 13, color: p.text),
-                        ),
-                      ),
-                      if (w.id == winState.selectedWindowId)
-                        Icon(Icons.check_circle_rounded,
-                            size: 16, color: p.accent),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildHostHealthCard({
-    required VibePalette p,
-    required HostProfile profile,
-    required bool isActive,
-    required bool connected,
-    required HostHealthProbe? probe,
-    HostInfo? liveHostInfo,
-    required bool canDelete,
-  }) {
-    final online = connected || (probe?.online ?? false);
-    final agentStatusLabel = switch (probe?.agentStatus ?? 'idle') {
-      'working' => '执行中',
-      'waiting_approval' => '待审批',
-      _ => '空闲',
-    };
-    final agentColor = switch (probe?.agentStatus ?? 'idle') {
-      'working' => p.accent,
-      'waiting_approval' => p.warning,
-      _ => p.muted,
-    };
-
-    return Container(
-      padding: const EdgeInsets.all(13),
-      decoration: BoxDecoration(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isActive ? p.accent : p.border,
-          width: isActive ? 1.5 : 1.0,
-        ),
-        boxShadow: p.isDark
-            ? null
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.03),
-                  blurRadius: 10,
-                  offset: const Offset(0, 2),
-                ),
-              ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 9,
-                height: 9,
-                decoration: BoxDecoration(
-                  color: online
-                      ? p.success
-                      : (probe == null ? p.warning : p.danger),
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  profile.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w700,
-                    color: p.text,
-                  ),
-                ),
-              ),
-              if (connected)
-                _miniTag(p, '当前已连', p.success)
-              else if (isActive)
-                _miniTag(p, '默认', p.accent),
-              if (probe?.rttMs != null) ...[
-                const SizedBox(width: 5),
-                _miniTag(p, '${probe!.rttMs}ms', p.muted),
-              ],
-            ],
-          ),
-          const SizedBox(height: 5),
-          Text(
-            profile.wsUrl,
-            style: TextStyle(
-                fontSize: 11.5, color: p.muted, fontFamily: 'monospace'),
-          ),
-          if (probe != null && probe.online) ...[
-            const SizedBox(height: 7),
-            Wrap(
-              spacing: 6,
-              runSpacing: 5,
-              children: [
-                _miniTag(
-                  p,
-                  '${probe.osName.toUpperCase()} · ${probe.displayServer}',
-                  p.text,
-                ),
-                if (probe.version.isNotEmpty)
-                  _miniTag(
-                    p,
-                    probe.buildId.isNotEmpty
-                        ? 'v${probe.version} · ${probe.buildId}'
-                        : 'v${probe.version}',
-                    p.muted,
-                  ),
-                _miniTag(p, '窗口 ${probe.windowCount}', p.text),
-                _miniTag(p, 'Agent $agentStatusLabel', agentColor),
-                if (probe.cdpActiveCount > 0)
-                  _miniTag(p, 'CDP ${probe.cdpActiveCount} 激活', p.success),
-              ],
-            ),
-            if (probe.activeSessionTitle.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                '当前会话: ${probe.activeSessionTitle}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11.5, color: p.muted),
-              ),
-            ],
-          ] else if (connected) ...[
-            const SizedBox(height: 7),
-            Wrap(
-              spacing: 6,
-              runSpacing: 5,
-              children: [
-                if (liveHostInfo != null)
-                  _miniTag(
-                    p,
-                    '${liveHostInfo.os.toUpperCase()} · ${liveHostInfo.displayServer}',
-                    p.text,
-                  ),
-                _miniTag(p, 'WS 已连接', p.success),
-              ],
-            ),
-          ] else if (probe != null && probe.error != null) ...[
-            const SizedBox(height: 5),
-            Text(
-              '离线 (${probe.error})',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 11.5, color: p.danger),
-            ),
-          ],
-          const SizedBox(height: 9),
-          Row(
-            children: [
-              FilledButton.tonal(
-                onPressed: () => _connectHost(profile),
-                style: FilledButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  backgroundColor: p.accent.withValues(alpha: 0.14),
-                  foregroundColor: p.accent,
-                ),
-                child: Text(connected ? '重连并刷新' : '连接并切换',
-                    style: const TextStyle(fontSize: 12)),
-              ),
-              const Spacer(),
-              IconButton(
-                tooltip: '编辑主机',
-                onPressed: () => _showEditHostDialog(existing: profile),
-                icon: Icon(Icons.edit_outlined, size: 18, color: p.muted),
-              ),
-              if (canDelete)
-                IconButton(
-                  tooltip: '删除主机',
-                  onPressed: () async {
-                    await ref
-                        .read(settingsProvider.notifier)
-                        .deleteHostProfile(profile.id);
-                    unawaited(_probeAllHosts());
-                  },
-                  icon:
-                      Icon(Icons.delete_outline_rounded, size: 18, color: p.danger),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  IconData _ideIconFor(String ideId) {
-    return switch (ideId.toLowerCase()) {
-      'antigravity' => Icons.auto_awesome_rounded,
-      'chatgpt' => Icons.chat_bubble_outline_rounded,
-      'claude' => Icons.psychology_rounded,
-      'vscode' => Icons.code_rounded,
-      'cursor' => Icons.edit_note_rounded,
-      'workbuddy' => Icons.smart_toy_outlined,
-      _ => Icons.terminal_rounded,
-    };
-  }
-
-  List<HostIdeApp> _sortedIdeApps() {
-    final list = List<HostIdeApp>.from(_ideApps);
-    int rank(HostIdeApp a) {
-      if (a.running && a.cdpActive) return 0;
-      if (a.running) return 1;
-      if (a.installed) return 2;
-      return 3;
-    }
-
-    list.sort((a, b) => rank(a).compareTo(rank(b)));
-    return list;
-  }
-
   Widget _buildQuickAppStrip(
     VibePalette p, {
     required void Function(VoidCallback) sheetSetState,
     required VoidCallback onDone,
   }) {
-    final installed = _sortedIdeApps().where((a) => a.installed).toList();
+    final installed = sortIdeApps(_ideApps).where((a) => a.installed).toList();
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
       decoration: BoxDecoration(
@@ -7070,7 +5928,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Icon(_ideIconFor(app.id), size: 15, color: p.text),
+                        Icon(ideIconFor(app.id), size: 15, color: p.text),
                         const SizedBox(width: 5),
                         Text(
                           app.name,
@@ -7097,1233 +5955,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildIdeAppCard(VibePalette p, HostIdeApp app) {
-    final isBusy = _busyIdeId == app.id;
-    final isCli = app.isCli;
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: (app.cdpActive || (isCli && app.running))
-              ? p.success.withValues(alpha: 0.45)
-              : p.border,
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: (app.installed ? p.accent : p.muted).withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(
-              _ideIconFor(app.id),
-              size: 20,
-              color: app.installed ? p.accent : p.muted,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 5,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      app.name,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                        color: p.text,
-                      ),
-                    ),
-                    if (!app.installed)
-                      _miniTag(p, '未检测到', p.muted)
-                    else ...[
-                      _miniTag(
-                        p,
-                        app.running ? '运行中' : '未启动',
-                        app.running ? p.success : p.muted,
-                      ),
-                      if (isCli)
-                        _miniTag(p, 'CLI', p.accent)
-                      else if (app.cdpActive)
-                        _miniTag(p, 'CDP :${app.cdpPort}', p.success)
-                      else if (app.running)
-                        _miniTag(p, '需重启开CDP', p.warning),
-                      if (app.supportsAccounts)
-                        _miniTag(
-                          p,
-                          app.activeAccountLabel.isNotEmpty
-                              ? '👤 ${app.activeAccountLabel}'
-                              : (app.currentUsername.isNotEmpty
-                                  ? '👤 ${app.currentUsername}'
-                                  : '未保存账号'),
-                          (app.activeAccountLabel.isNotEmpty ||
-                                  app.currentUsername.isNotEmpty)
-                              ? p.accent
-                              : p.muted,
-                        ),
-                    ],
-                  ],
-                ),
-                if (app.exePath.isNotEmpty) ...[
-                  const SizedBox(height: 3),
-                  Text(
-                    app.exePath,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 10.5, color: p.muted),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(width: 6),
-          if (app.installed)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 168),
-              child: Wrap(
-                spacing: 4,
-                runSpacing: 4,
-                alignment: WrapAlignment.end,
-                children: [
-                  if (app.supportsAccounts)
-                    OutlinedButton(
-                      onPressed: isBusy
-                          ? null
-                          : () => unawaited(_openIdeAccountSheet(
-                                ideId: app.id,
-                                ideName: app.name,
-                              )),
-                      style: OutlinedButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                      ),
-                      child: Text(
-                        app.accountCount > 0
-                            ? '切号(${app.accountCount})'
-                            : '账号',
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                    ),
-                  if (!app.running)
-                    OutlinedButton(
-                      onPressed:
-                          isBusy ? null : () => _launchIde(app, restart: false),
-                      style: OutlinedButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                      ),
-                      child: Text(isCli ? '启动终端' : '启动 CDP',
-                          style: const TextStyle(fontSize: 11.5)),
-                    )
-                  else ...[
-                    if (!isCli && !app.cdpActive)
-                      OutlinedButton(
-                        onPressed: isBusy
-                            ? null
-                            : () => _launchIde(app, restart: true),
-                        style: OutlinedButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
-                        ),
-                        child: const Text('重启 CDP',
-                            style: TextStyle(fontSize: 11)),
-                      ),
-                    FilledButton.tonal(
-                      onPressed: isBusy ? null : () => _focusIde(app),
-                      style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        backgroundColor: p.accent.withValues(alpha: 0.14),
-                        foregroundColor: p.accent,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                      ),
-                      child: const Text('切换', style: TextStyle(fontSize: 11.5)),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Tab 3: 我的 (Theme Toggle, Voice & Input Settings, App Info)
-  // ---------------------------------------------------------------------------
-
-  Widget _buildMineTab({
-    required VibePalette p,
-    required bool connected,
-    required AppSettings settings,
-    required SocketSnapshot connSnap,
-  }) {
-    final settingsCtrl = ref.read(settingsProvider.notifier);
-    final hotCfg = ref.watch(appUpdateProvider).hotConfig;
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 22),
-      children: [
-        // Identity & Connection Summary Banner
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: p.panel,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: p.border),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [p.accent, const Color(0xFF06B6D4)],
-                  ),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Icon(Icons.bolt_rounded,
-                    size: 26, color: Colors.white),
-              ),
-              const SizedBox(width: 13),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      settings.clientName,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                        color: p.text,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      connected
-                          ? '已连接至 ${settings.activeHost.name} (${connSnap.hostInfo?.hostname ?? ''})'
-                          : '当前未连接 · 默认主机: ${settings.activeHost.name}',
-                      style: TextStyle(fontSize: 12, color: p.muted),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                onPressed: _showEditClientNameDialog,
-                icon: Icon(Icons.edit_outlined, size: 19, color: p.muted),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-
-        _settingsSection(
-          p: p,
-          title: '外观主题',
-          children: [
-            SwitchListTile(
-              title: Text('深色极客主题',
-                  style: TextStyle(fontSize: 14, color: p.text)),
-              subtitle: Text('默认关闭即为「灵光」浅色极简毛玻璃风',
-                  style: TextStyle(fontSize: 11.5, color: p.muted)),
-              value: settings.isDarkTheme,
-              onChanged: (v) async {
-                await settingsCtrl.update(settings.copyWith(isDarkTheme: v));
-                if (settings.overlayMode == 'mini' &&
-                    OverlayNotifier.isSupported) {
-                  await _syncActiveOverlay(forceShow: true);
-                }
-              },
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-
-        _settingsSection(
-          p: p,
-          title: OverlayNotifier.isIOS ? '通知与系统灵动岛' : '通知、保活与灵动中岛',
-          children: [
-            SwitchListTile(
-              title: Text(
-                OverlayNotifier.isIOS ? 'iOS 系统通知推送' : '系统消息通知（适配小米）',
-                style: TextStyle(fontSize: 14, color: p.text),
-              ),
-              subtitle: Text(
-                OverlayNotifier.isNotificationSupported
-                    ? (_notifPermGranted
-                        ? (OverlayNotifier.isIOS
-                            ? '后台或切到其他页时推送 iOS 顶部横幅，支持通知栏直接允许/拒绝'
-                            : '后台或切到其他页时推送高优先级系统横幅通知')
-                        : (OverlayNotifier.isIOS
-                            ? '需授权系统通知权限（允许横幅与声音提醒）'
-                            : '需授权通知权限（小米请在系统通知设置中开启「悬浮通知」）'))
-                    : '当前平台暂不支持移动系统通知栏推送',
-                style: TextStyle(fontSize: 11.5, color: p.muted),
-              ),
-              value: settings.systemNotifications,
-              onChanged: (v) async {
-                await settingsCtrl
-                    .update(settings.copyWith(systemNotifications: v));
-                if (v && OverlayNotifier.isNotificationSupported) {
-                  final granted = await OverlayNotifier.canPostNotifications();
-                  if (!mounted) return;
-                  setState(() => _notifPermGranted = granted);
-                  if (!granted) {
-                    await OverlayNotifier.requestNotificationPermission();
-                  }
-                }
-              },
-            ),
-            ListTile(
-              dense: true,
-              title: Text(
-                OverlayNotifier.isNotificationSupported
-                    ? (_notifPermGranted ? '通知权限：已授权' : '通知权限：未授权')
-                    : '通知权限：当前平台不支持',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: !OverlayNotifier.isNotificationSupported
-                      ? p.muted
-                      : (_notifPermGranted ? p.success : p.warning),
-                ),
-              ),
-              trailing: Wrap(
-                spacing: 4,
-                children: [
-                  TextButton(
-                    onPressed: OverlayNotifier.isNotificationSupported
-                        ? () => unawaited(
-                              OverlayNotifier.openNotificationSettings(),
-                            )
-                        : null,
-                    child: const Text('通知设置'),
-                  ),
-                  TextButton(
-                    onPressed: OverlayNotifier.isNotificationSupported
-                        ? () async {
-                            final granted =
-                                await OverlayNotifier.canPostNotifications();
-                            if (!mounted) return;
-                            setState(() => _notifPermGranted = granted);
-                            if (!granted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    OverlayNotifier.isIOS
-                                        ? '请先在弹出的系统窗口或「设置 → 通知」允许 VibeHelper 通知'
-                                        : '请先授予通知权限，小米建议同时开启悬浮通知',
-                                  ),
-                                  duration: const Duration(seconds: 3),
-                                ),
-                              );
-                              await OverlayNotifier.requestNotificationPermission();
-                              return;
-                            }
-                            await OverlayNotifier.showSystemNotification(
-                              title: 'Agent 请求授权',
-                              body: '这是一条测试通知：如果能看到顶部横幅和允许/拒绝按钮，说明通知通道正常。',
-                              showActions: true,
-                            );
-                          }
-                        : null,
-                    child: const Text('测试通知'),
-                  ),
-                ],
-              ),
-            ),
-            if (!OverlayNotifier.isIOS) ...[
-              Divider(height: 1, color: p.border),
-              SwitchListTile(
-                title: Text('小米后台保活服务',
-                    style: TextStyle(fontSize: 14, color: p.text)),
-                subtitle: Text(
-                  OverlayNotifier.isSupported
-                      ? '通过轻量前台服务防止 HyperOS / MIUI 切后台断连，保证中岛实时跳动'
-                      : '仅 Android 设备支持后台保活服务',
-                  style: TextStyle(fontSize: 11.5, color: p.muted),
-                ),
-                value: settings.backgroundKeepAlive,
-                onChanged: OverlayNotifier.isSupported
-                    ? (v) async {
-                        await settingsCtrl
-                            .update(settings.copyWith(backgroundKeepAlive: v));
-                        _syncKeepAlive();
-                      }
-                    : null,
-              ),
-            ],
-            Divider(height: 1, color: p.border),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    OverlayNotifier.isIOS ? '系统灵动岛实时活动' : '悬浮窗显示形态',
-                    style: TextStyle(fontSize: 14, color: p.text),
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: SegmentedButton<String>(
-                      showSelectedIcon: false,
-                      segments: OverlayNotifier.isIOS
-                          ? const [
-                              ButtonSegment(value: 'off', label: Text('关闭')),
-                              ButtonSegment(
-                                  value: 'island', label: Text('系统灵动岛')),
-                            ]
-                          : const [
-                              ButtonSegment(value: 'off', label: Text('关闭')),
-                              ButtonSegment(
-                                  value: 'island', label: Text('灵动中岛')),
-                              ButtonSegment(
-                                  value: 'mini', label: Text('简版悬浮')),
-                            ],
-                      selected: {
-                        (OverlayNotifier.isIOS && settings.overlayMode == 'mini')
-                            ? 'island'
-                            : settings.overlayMode,
-                      },
-                      onSelectionChanged: (sel) async {
-                        final nextMode = sel.first;
-                        await settingsCtrl
-                            .update(settings.copyWith(overlayMode: nextMode));
-                        if (OverlayNotifier.isIOS) {
-                          if (nextMode == 'off') {
-                            await OverlayNotifier.hideIsland();
-                          } else {
-                            await _syncActiveOverlay(forceShow: true);
-                          }
-                          return;
-                        }
-                        if (!OverlayNotifier.isOverlaySupported) return;
-                        if (nextMode == 'off') {
-                          await OverlayNotifier.hideIsland();
-                          await OverlayNotifier.hideMiniWindow();
-                          return;
-                        }
-                        final granted = await OverlayNotifier.canDrawOverlays();
-                        final a11yEnabled =
-                            await OverlayNotifier.isAccessibilityIslandEnabled();
-                        if (!mounted) return;
-                        setState(() {
-                          _overlayPermGranted = granted;
-                          _a11yIslandEnabled = a11yEnabled;
-                        });
-                        final canShow =
-                            nextMode == 'island' ? (a11yEnabled || granted) : granted;
-                        if (!canShow) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('请授予悬浮窗权限，或在下方开启「贴顶挖孔无障碍模式」'),
-                              duration: Duration(seconds: 3),
-                            ),
-                          );
-                          await OverlayNotifier.requestOverlayPermission();
-                        } else {
-                          await _syncActiveOverlay(forceShow: true);
-                        }
-                      },
-                    ),
-                  ),
-                  if (OverlayNotifier.isIOS) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '应用在前台时不显示中岛；切到后台或锁屏后在 iPhone 灵动岛与锁屏显示实时活动',
-                      style: TextStyle(fontSize: 11.5, color: p.muted),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            if (OverlayNotifier.isSupported)
-              ListTile(
-                dense: true,
-                title: Text(
-                  _overlayPermGranted ? '悬浮窗权限：已授权' : '悬浮窗权限：未授权',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: _overlayPermGranted ? p.success : p.warning,
-                  ),
-                ),
-                trailing: TextButton(
-                  onPressed: () async {
-                    final granted = await OverlayNotifier.canDrawOverlays();
-                    final a11yEnabled =
-                        await OverlayNotifier.isAccessibilityIslandEnabled();
-                    if (!mounted) return;
-                    setState(() {
-                      _overlayPermGranted = granted;
-                      _a11yIslandEnabled = a11yEnabled;
-                    });
-                    final nextMode = settings.overlayMode == 'off'
-                        ? 'island'
-                        : settings.overlayMode;
-                    final canShow =
-                        nextMode == 'island' ? (a11yEnabled || granted) : granted;
-                    if (!canShow) {
-                      await OverlayNotifier.requestOverlayPermission();
-                      return;
-                    }
-                    if (nextMode != settings.overlayMode) {
-                      await settingsCtrl
-                          .update(settings.copyWith(overlayMode: nextMode));
-                    }
-                    await _syncActiveOverlay(forceShow: true, expanded: true);
-                  },
-                  child: Text(
-                    (_overlayPermGranted ||
-                            (settings.overlayMode == 'island' &&
-                                _a11yIslandEnabled))
-                        ? '展开预览'
-                        : '去授权',
-                  ),
-                ),
-              ),
-            if (settings.overlayMode == 'island' ||
-                (OverlayNotifier.isIOS && settings.overlayMode != 'off')) ...[
-              Divider(height: 1, color: p.border),
-              if (OverlayNotifier.isSupported)
-                ListTile(
-                  title: Text('贴顶挖孔无障碍模式（推荐）',
-                      style: TextStyle(fontSize: 13.5, color: p.text)),
-                  subtitle: Text(
-                    _a11yIslandEnabled
-                        ? '已开启 · 中岛显示在状态栏上方，可直接贴挖孔点击展开'
-                        : '未开启 · 开启后可像原生灵动岛一样直接贴顶点击（到无障碍→已下载的应用中启用「VibeHelper 灵动中岛」）',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: _a11yIslandEnabled ? p.success : p.muted,
-                    ),
-                  ),
-                  trailing: TextButton(
-                    onPressed: () =>
-                        unawaited(OverlayNotifier.openAccessibilitySettings()),
-                    child: Text(_a11yIslandEnabled ? '已开启' : '去开启'),
-                  ),
-                ),
-              if (OverlayNotifier.isSupported) Divider(height: 1, color: p.border),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('中岛小宠物形象',
-                        style: TextStyle(fontSize: 13.5, color: p.text)),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<String>(
-                        showSelectedIcon: false,
-                        segments: const [
-                          ButtonSegment(value: 'shiba', label: Text('像素柴犬')),
-                          ButtonSegment(value: 'cat', label: Text('像素黑猫')),
-                          ButtonSegment(value: 'bot', label: Text('机器人')),
-                        ],
-                        selected: {settings.islandPet},
-                        onSelectionChanged: (sel) async {
-                          final pet = sel.first;
-                          await settingsCtrl
-                              .update(settings.copyWith(islandPet: pet));
-                          await _syncActiveOverlay(forceShow: true);
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              SwitchListTile(
-                title: Text('待审批 / 提问时自动展开中岛',
-                    style: TextStyle(fontSize: 13.5, color: p.text)),
-                subtitle: Text(
-                  settings.islandAutoExpand
-                      ? '自动弹出方便直接点允许/拒绝，处理后收起胶囊'
-                      : '仅保留顶部胶囊高亮，需手动轻触中岛展开',
-                  style: TextStyle(fontSize: 11.5, color: p.muted),
-                ),
-                value: settings.islandAutoExpand,
-                onChanged: (v) async {
-                  await settingsCtrl
-                      .update(settings.copyWith(islandAutoExpand: v));
-                  await _syncActiveOverlay();
-                },
-              ),
-              if (!OverlayNotifier.isIOS) ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('中岛左右宽度微调',
-                              style: TextStyle(fontSize: 13, color: p.text)),
-                          Text('${settings.islandWidth} dp',
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  fontFamily: 'monospace',
-                                  color: p.accent)),
-                        ],
-                      ),
-                      Slider(
-                        value: settings.islandWidth.toDouble().clamp(140, 300),
-                        min: 140,
-                        max: 300,
-                        divisions: 32,
-                        onChanged: (v) async {
-                          await settingsCtrl.update(
-                            settings.copyWith(islandWidth: v.round()),
-                          );
-                          await _syncActiveOverlay();
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('中岛顶部位置微调（适配挖孔）',
-                              style: TextStyle(fontSize: 13, color: p.text)),
-                          Text('${settings.islandYOffset} dp',
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  fontFamily: 'monospace',
-                                  color: p.accent)),
-                        ],
-                      ),
-                      Slider(
-                        value: settings.islandYOffset.toDouble().clamp(0, 60),
-                        min: 0,
-                        max: 60,
-                        divisions: 60,
-                        onChanged: (v) async {
-                          await settingsCtrl.update(
-                            settings.copyWith(islandYOffset: v.round()),
-                          );
-                          await _syncActiveOverlay();
-                        },
-                      ),
-                      Text(
-                        _a11yIslandEnabled
-                            ? '无障碍模式已开启，可调至 6–12dp 贴合前置挖孔'
-                            : '普通悬浮窗建议 24–36dp；开启上方无障碍模式后可贴顶点击',
-                        style: TextStyle(fontSize: 11, color: p.muted),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ],
-        ),
-        const SizedBox(height: 12),
-
-        _settingsSection(
-          p: p,
-          title: '语音与远程输入',
-          children: [
-            SwitchListTile(
-              title: Text('输入法语音停顿 1.8s 自动发送',
-                  style: TextStyle(fontSize: 14, color: p.text)),
-              subtitle: Text('用输入法语音键盘说完后，停顿自动注入远程 IDE',
-                  style: TextStyle(fontSize: 11.5, color: p.muted)),
-              value: settings.imeAutoSendOnPause,
-              onChanged: (v) =>
-                  settingsCtrl.update(settings.copyWith(imeAutoSendOnPause: v)),
-            ),
-            Divider(height: 1, color: p.border),
-            SwitchListTile(
-              title: Text('粘贴后恢复原剪贴板',
-                  style: TextStyle(fontSize: 14, color: p.text)),
-              value: settings.restoreClipboard,
-              onChanged: (v) =>
-                  settingsCtrl.update(settings.copyWith(restoreClipboard: v)),
-            ),
-            Divider(height: 1, color: p.border),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text('粘贴快捷键策略',
-                        style: TextStyle(fontSize: 14, color: p.text)),
-                  ),
-                  DropdownButton<PasteShortcut>(
-                    value: settings.pasteShortcut,
-                    dropdownColor: p.panel,
-                    underline: const SizedBox.shrink(),
-                    style: TextStyle(fontSize: 13, color: p.accent),
-                    items: const [
-                      DropdownMenuItem(
-                        value: PasteShortcut.auto,
-                        child: Text('自动适配 (IDE/终端)'),
-                      ),
-                      DropdownMenuItem(
-                        value: PasteShortcut.ctrlV,
-                        child: Text('Ctrl + V'),
-                      ),
-                      DropdownMenuItem(
-                        value: PasteShortcut.ctrlShiftV,
-                        child: Text('Ctrl + Shift + V'),
-                      ),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) {
-                        settingsCtrl.update(
-                          settings.copyWith(pasteShortcut: v),
-                        );
-                      }
-                    },
-                  ),
-                ],
-              ),
-            ),
-            Divider(height: 1, color: p.border),
-            SwitchListTile(
-              title: Text('本机自定义语音门限 (VAD)',
-                  style: TextStyle(fontSize: 14, color: p.text)),
-              subtitle: Text(
-                settings.vadUseLocalOverride
-                    ? '已启用本机参数（即时生效，不被宿主机热更新覆盖）'
-                    : '跟随宿主机热补丁 #${hotCfg.hotVersion}（峰值 ${hotCfg.vadPeakThreshold} · RMS ${hotCfg.vadRmsThreshold.round()} · 尾音 ${hotCfg.vadHangoverMs}ms）',
-                style: TextStyle(fontSize: 11.5, color: p.muted),
-              ),
-              value: settings.vadUseLocalOverride,
-              onChanged: (v) {
-                settingsCtrl.update(
-                  v
-                      ? settings.copyWith(
-                          vadUseLocalOverride: true,
-                          vadPeakThreshold: settings.vadPeakThreshold,
-                          vadRmsThreshold: settings.vadRmsThreshold,
-                          vadHangoverMs: settings.vadHangoverMs,
-                        )
-                      : settings.copyWith(vadUseLocalOverride: false),
-                );
-              },
-            ),
-            if (settings.vadUseLocalOverride) ...[
-              Divider(height: 1, color: p.border),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 6,
-                      children: [
-                        for (final (label, peak, rms, hang) in const [
-                          ('超灵敏（轻声）', 120, 45, 700),
-                          ('标准（推荐）', 220, 75, 600),
-                          ('强抗噪（嘈杂）', 520, 180, 450),
-                        ])
-                          ActionChip(
-                            label:
-                                Text(label, style: const TextStyle(fontSize: 12)),
-                            visualDensity: VisualDensity.compact,
-                            backgroundColor: (settings.vadPeakThreshold == peak &&
-                                    settings.vadRmsThreshold == rms &&
-                                    settings.vadHangoverMs == hang)
-                                ? p.accent.withValues(alpha: 0.16)
-                                : p.panelAlt,
-                            side: BorderSide(
-                              color: (settings.vadPeakThreshold == peak &&
-                                      settings.vadRmsThreshold == rms &&
-                                      settings.vadHangoverMs == hang)
-                                  ? p.accent
-                                  : p.border,
-                            ),
-                            onPressed: () {
-                              settingsCtrl.update(
-                                settings.copyWith(
-                                  vadPeakThreshold: peak,
-                                  vadRmsThreshold: rms,
-                                  vadHangoverMs: hang,
-                                ),
-                              );
-                            },
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    for (final (title, valueText, value, minV, maxV, divs, onVal)
-                        in [
-                      (
-                        '峰值门限（越低越灵敏）',
-                        '${settings.vadPeakThreshold}',
-                        settings.vadPeakThreshold.toDouble().clamp(80.0, 1200.0),
-                        80.0,
-                        1200.0,
-                        112,
-                        (double v) => settingsCtrl.update(
-                              settings.copyWith(vadPeakThreshold: v.round()),
-                            ),
-                      ),
-                      (
-                        'RMS 门限（越低越灵敏）',
-                        '${settings.vadRmsThreshold}',
-                        settings.vadRmsThreshold.toDouble().clamp(30.0, 500.0),
-                        30.0,
-                        500.0,
-                        94,
-                        (double v) => settingsCtrl.update(
-                              settings.copyWith(vadRmsThreshold: v.round()),
-                            ),
-                      ),
-                      (
-                        '尾音保持（防止吞字）',
-                        '${settings.vadHangoverMs} ms',
-                        settings.vadHangoverMs.toDouble().clamp(200.0, 1500.0),
-                        200.0,
-                        1500.0,
-                        26,
-                        (double v) => settingsCtrl.update(
-                              settings.copyWith(vadHangoverMs: v.round()),
-                            ),
-                      ),
-                    ]) ...[
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(title,
-                              style: TextStyle(fontSize: 13, color: p.text)),
-                          Text(
-                            valueText,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontFamily: 'monospace',
-                              color: p.accent,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Slider(
-                        value: value,
-                        min: minV,
-                        max: maxV,
-                        divisions: divs,
-                        onChanged: onVal,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-          ],
-        ),
-        const SizedBox(height: 12),
-
-        _settingsSection(
-          p: p,
-          title: '多主机与关于',
-          children: [
-            ListTile(
-              leading: Icon(Icons.data_usage_rounded, size: 20, color: p.accent),
-              title: Text('使用量与剩余额度查询',
-                  style: TextStyle(fontSize: 14, color: p.text)),
-              subtitle: Text('查看各模型剩余额度、今日轮次与会话估算消耗',
-                  style: TextStyle(fontSize: 11.5, color: p.muted)),
-              trailing:
-                  Icon(Icons.chevron_right_rounded, color: p.muted),
-              onTap: () => showUsageQuotaSheet(context, ref),
-            ),
-            Divider(height: 1, color: p.border),
-            ListTile(
-              leading: Icon(Icons.dns_rounded, size: 20, color: p.accent),
-              title: Text('管理多 Host 与 IDE (CDP)',
-                  style: TextStyle(fontSize: 14, color: p.text)),
-              trailing:
-                  Icon(Icons.chevron_right_rounded, color: p.muted),
-              onTap: () => _switchToTab(3),
-            ),
-            Divider(height: 1, color: p.border),
-            Consumer(
-              builder: (context, ref, _) {
-                final upd = ref.watch(appUpdateProvider);
-                final hasReinstall = upd.decision?.isReinstall ?? false;
-                return ListTile(
-                  leading: Icon(
-                    Icons.system_update_rounded,
-                    size: 20,
-                    color: hasReinstall ? p.warning : p.accent,
-                  ),
-                  title: Text('应用更新与热补丁',
-                      style: TextStyle(fontSize: 14, color: p.text)),
-                  subtitle: Text(
-                    hasReinstall
-                        ? '发现新版 v${upd.decision!.latestVersion}+${upd.decision!.latestBuild} · 需重新安装'
-                        : '当前 v${upd.clientVersion}+${upd.clientBuild} · 热补丁 #${upd.hotConfig.hotVersion}',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: hasReinstall ? p.warning : p.muted,
-                    ),
-                  ),
-                  trailing: upd.checking
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : Icon(Icons.chevron_right_rounded, color: p.muted),
-                  onTap: () => _openUpdateSheet(p),
-                );
-              },
-            ),
-            Divider(height: 1, color: p.border),
-            ListTile(
-              leading: Icon(Icons.info_outline_rounded, size: 20, color: p.accent),
-              title: Text('VibeHelper v${AppBuildInfo.appVersion}',
-                  style: TextStyle(
-                      fontSize: 14, fontWeight: FontWeight.w600, color: p.text)),
-              subtitle: Text(
-                'Electron CDP 零抢焦 · 双向会话同步 · 热更新与灵动岛协同',
-                style: TextStyle(fontSize: 11.5, color: p.muted),
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _settingsSection({
-    required VibePalette p,
-    required String title,
-    required List<Widget> children,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 4, bottom: 6),
-          child: Text(
-            title,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w700,
-              color: p.muted,
-            ),
-          ),
-        ),
-        Container(
-          decoration: BoxDecoration(
-            color: p.panel,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: p.border),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(children: children),
-        ),
-      ],
-    );
-  }
-
-  Widget _emptyHintCard(VibePalette p, String text) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.border),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(fontSize: 12.5, color: p.muted, height: 1.45),
-      ),
-    );
-  }
-
-  Widget _miniTag(VibePalette p, String text, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          color: color,
-        ),
-      ),
-    );
-  }
-
-  void _openUpdateSheet(VibePalette p) {
-    unawaited(ref.read(appUpdateProvider.notifier).checkForUpdates());
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: p.bg,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => Consumer(
-        builder: (ctx, sheetRef, _) {
-          final upd = sheetRef.watch(appUpdateProvider);
-          final ctrl = sheetRef.read(appUpdateProvider.notifier);
-          final dec = upd.decision;
-          final badgeColor = dec == null
-              ? p.accent
-              : (dec.isReinstall
-                  ? p.warning
-                  : (dec.reason == 'hot_updated' || dec.isHotUpdate
-                      ? p.success
-                      : p.muted));
-          final badgeLabel = dec == null
-              ? '检查中'
-              : (dec.isReinstall
-                  ? '系统判定：需要重新安装'
-                  : (dec.reason == 'hot_updated' || dec.isHotUpdate
-                      ? '系统判定：免重装热更新'
-                      : '已是最新状态'));
-
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(18, 14, 18, 20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.system_update_rounded, size: 20, color: p.accent),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '客户端更新中心 (Host 直连)',
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w700,
-                            color: p.text,
-                          ),
-                        ),
-                      ),
-                      _miniTag(p, badgeLabel, badgeColor),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: p.panel,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: p.border),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '当前版本：v${upd.clientVersion}+${upd.clientBuild} · 原生代 #${AppBuildInfo.nativeVersion} · 配置热补 #${upd.hotConfig.hotVersion}',
-                          style: TextStyle(fontSize: 12, color: p.muted),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          upd.shorebirdAvailable
-                              ? '代码热更：已启用'
-                                  '${upd.shorebirdPatchNumber != null ? ' · 补丁 #${upd.shorebirdPatchNumber}' : ' · 基础包'}'
-                                  '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : upd.shorebirdUnreachable ? '（Host 热更中转暂不可用，请检查 Host 连接）' : ''}'
-                              : '代码热更：未激活（需安装 Shorebird 基础包）',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: upd.shorebirdUnreachable
-                                ? p.warning
-                                : (upd.hasShorebirdPatchAction
-                                    ? p.success
-                                    : p.muted),
-                            fontWeight: (upd.hasShorebirdPatchAction ||
-                                    upd.shorebirdUnreachable)
-                                ? FontWeight.w600
-                                : FontWeight.normal,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '语音门限：峰值 ${upd.hotConfig.vadPeakThreshold} · RMS ${upd.hotConfig.vadRmsThreshold.round()} · 尾音 ${upd.hotConfig.vadHangoverMs}ms',
-                          style: TextStyle(fontSize: 11.5, color: p.muted),
-                        ),
-                        if (upd.statusMessage != null) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            upd.statusMessage!,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: p.text,
-                            ),
-                          ),
-                        ],
-                        if (dec != null && dec.changelog.isNotEmpty) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            '更新说明：${dec.changelog}',
-                            style: TextStyle(fontSize: 11.5, color: p.muted),
-                          ),
-                        ],
-                        if (upd.error != null) ...[
-                          const SizedBox(height: 6),
-                          Text(
-                            upd.error!,
-                            style: TextStyle(fontSize: 12, color: p.danger),
-                          ),
-                        ],
-                        if (upd.downloading && upd.downloadProgress != null) ...[
-                          const SizedBox(height: 10),
-                          LinearProgressIndicator(value: upd.downloadProgress),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  if (upd.shorebirdAvailable &&
-                      (upd.shorebirdPatchStatus == 'outdated' ||
-                          upd.shorebirdUnreachable)) ...[
-                    FilledButton.icon(
-                      onPressed: upd.patchingCodePush
-                          ? null
-                          : () => unawaited(ctrl.downloadShorebirdPatch()),
-                      icon: const Icon(Icons.bolt_rounded, size: 18),
-                      label: Text(
-                        upd.patchingCodePush
-                            ? '正在下载代码热更新补丁...'
-                            : (upd.shorebirdUnreachable
-                                ? '重试拉取代码热更新补丁'
-                                : '下载代码热更新补丁（免重装）'),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ] else if (upd.shorebirdAvailable &&
-                      upd.shorebirdPatchStatus == 'restartRequired') ...[
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: p.success.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: p.success.withValues(alpha: 0.35),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.check_circle_rounded,
-                            size: 18,
-                            color: p.success,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              '代码热更新补丁已安装，完全关闭并重启 App 即可生效',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: p.text,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  if (dec != null && dec.isReinstall) ...[
-                    if (!OverlayNotifier.isIOS)
-                      FilledButton.icon(
-                        onPressed: upd.downloading
-                            ? null
-                            : () => unawaited(ctrl.downloadAndInstallAndroidApk()),
-                        icon: const Icon(Icons.download_rounded, size: 18),
-                        label: Text(
-                          upd.downloading ? '正在下载安装包...' : '下载并安装新版 APK',
-                        ),
-                      )
-                    else ...[
-                      FilledButton.icon(
-                        onPressed: () => unawaited(ctrl.openIosAltStoreUpdate()),
-                        icon: const Icon(Icons.phone_iphone_rounded, size: 18),
-                        label: const Text('通过 AltStore 更新安装 IPA'),
-                      ),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: dec.altstoreSourceUrl.isEmpty
-                                  ? null
-                                  : () {
-                                      Clipboard.setData(
-                                        ClipboardData(text: dec.altstoreSourceUrl),
-                                      );
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text('已复制 AltStore 源地址'),
-                                          duration: Duration(seconds: 2),
-                                        ),
-                                      );
-                                    },
-                              icon: const Icon(Icons.copy_rounded, size: 16),
-                              label: const Text('复制 AltStore 源'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: dec.downloadUrl.isEmpty
-                                  ? null
-                                  : () => unawaited(ctrl.openDirectPackageUrl()),
-                              icon: const Icon(Icons.open_in_browser_rounded, size: 16),
-                              label: const Text('下载 IPA'),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                  ],
-                  OutlinedButton.icon(
-                    onPressed: upd.checking
-                        ? null
-                        : () => unawaited(ctrl.checkForUpdates()),
-                    icon: const Icon(Icons.refresh_rounded, size: 17),
-                    label: Text(upd.checking ? '正在检查...' : '重新检查更新'),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
       ),
     );
   }

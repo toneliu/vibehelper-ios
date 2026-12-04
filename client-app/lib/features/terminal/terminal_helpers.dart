@@ -162,6 +162,60 @@ Uri? buildTerminalWsUri(
   );
 }
 
+/// Extracts up to the last [maxLines] non-blank lines from [terminal.buffer]
+/// wrapped in a fenced `text` markdown block for sending to AI.
+///
+/// Returns `''` when the terminal buffer contains no non-whitespace text.
+String extractTerminalTailForAi(
+  Terminal terminal, {
+  int maxLines = 60,
+  String cwd = '',
+  String shell = '',
+}) {
+  if (maxLines <= 0) return '';
+  final lines = terminal.buffer.lines;
+  if (lines.length == 0) return '';
+
+  var lastNonEmpty = -1;
+  for (var i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].getText().trim().isNotEmpty) {
+      lastNonEmpty = i;
+      break;
+    }
+  }
+  if (lastNonEmpty < 0) return '';
+
+  final start = (lastNonEmpty - maxLines + 1).clamp(0, lastNonEmpty);
+  final selected = <String>[
+    for (var i = start; i <= lastNonEmpty; i++) lines[i].getText().trimRight(),
+  ];
+
+  while (selected.isNotEmpty && selected.first.trim().isEmpty) {
+    selected.removeAt(0);
+  }
+  while (selected.isNotEmpty && selected.last.trim().isEmpty) {
+    selected.removeLast();
+  }
+  if (selected.isEmpty) return '';
+
+  final cleanShell = shell.trim();
+  final cleanCwd = cwd.trim();
+  final meta = <String>[
+    if (cleanShell.isNotEmpty) 'terminal ($cleanShell)',
+    if (cleanCwd.isNotEmpty) 'cwd: $cleanCwd',
+  ];
+
+  final body = selected.join('\n');
+  final fence = body.contains('```') ? '````' : '```';
+  final buf = StringBuffer()..writeln('${fence}text');
+  if (meta.isNotEmpty) {
+    buf.writeln('# ${meta.join(' ')}');
+  }
+  buf.writeln(body);
+  buf.write(fence);
+  return buf.toString();
+}
+
 /// Maps the app palette to an xterm theme with legible ANSI-16 colors.
 TerminalTheme terminalThemeFor(VibePalette p) {
   if (p.isDark) {
