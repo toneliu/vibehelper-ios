@@ -7,6 +7,7 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../protocol/messages.dart';
+import 'host_alert_notifier.dart';
 import 'pinned_http_client.dart';
 
 enum ConnectionPhase {
@@ -308,6 +309,10 @@ class VibeSocketClient {
       final now = DateTime.now().millisecondsSinceEpoch;
       final rtt = (now - parsed.timestamp!).clamp(0, 99999);
       _emitState(_snapshot.copyWith(rttMs: rtt));
+    }
+
+    if (parsed is HostAlertMessage) {
+      unawaited(HostAlertNotifier.handle(parsed));
     }
 
     final reqId = parsed.requestId;

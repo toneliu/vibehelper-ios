@@ -22,6 +22,7 @@ import '../connection/host_pair_dialog.dart';
 import '../reader/native_chat_view.dart';
 import '../reader/window_content_controller.dart';
 import '../stream/remote_direct_ime.dart';
+import '../stream/trackpad_surface.dart';
 import '../stream/webrtc_stream_controller.dart';
 import '../terminal/remote_terminal_view.dart';
 import '../update/update_controller.dart';
@@ -88,7 +89,14 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   double _lastBottomViewInset = 0.0;
   bool _screenAutoIme = true;
   String _screenTouchMode = 'tap'; // 'tap' | 'trackpad' | 'scroll' | 'drag'
-  Offset _virtualCursorNorm = const Offset(0.5, 0.5);
+  final ValueNotifier<Offset> _trackpadCursor =
+      ValueNotifier<Offset>(const Offset(0.5, 0.5));
+  double _trackpadSensitivity = TrackpadPrefs.defaultSensitivity;
+  double _trackpadAcceleration = TrackpadPrefs.defaultAcceleration;
+  bool _trackpadHintShown = false;
+  final ValueNotifier<TerminalOpenRequest?> _terminalOpenRequest =
+      ValueNotifier<TerminalOpenRequest?>(null);
+  int _terminalOpenSeq = 0;
   final Set<String> _stickyModifiers = <String>{};
   bool _screenImmersive = false;
   bool _screenLandscape = false;
@@ -134,6 +142,13 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _inputCtrl.addListener(_onInputControllerChanged);
+    unawaited(TrackpadPrefs.load().then((v) {
+      if (!mounted) return;
+      setState(() {
+        _trackpadSensitivity = v.$1;
+        _trackpadAcceleration = v.$2;
+      });
+    }));
     _screenInputCtrl.value = RemoteDirectImeHelper.sentinelValue();
     _screenInputCtrl.addListener(_onScreenDirectImeChanged);
     _msgSub = ref.read(socketClientProvider).messages.listen(_onHostMessage);
@@ -618,6 +633,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     _inputCtrl.removeListener(_onInputControllerChanged);
     _screenInputCtrl.removeListener(_onScreenDirectImeChanged);
     _inputCtrl.dispose();
+    _trackpadCursor.dispose();
+    _terminalOpenRequest.dispose();
     _inputFocus.dispose();
     _screenInputCtrl.dispose();
     _screenInputFocus.dispose();
@@ -2351,6 +2368,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       palette: p,
                       onOpenFiles: (cwd) =>
                           _openRemoteFilesPage(initialPath: cwd),
+                      openDirRequest: _terminalOpenRequest,
                     ),
                     _buildHostTab(
                       p: p,
@@ -4834,6 +4852,37 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     }
   }
 
+  /// Open a new remote terminal tab in [dir] and switch to the terminal tab.
+  void _openTerminalAt(String dir) {
+    if (dir.trim().isEmpty) return;
+    _terminalOpenRequest.value =
+        TerminalOpenRequest(dir: dir, seq: ++_terminalOpenSeq);
+    _switchToTab(2);
+  }
+
+  /// Insert a remote file path into the chat composer (quoted when needed).
+  void _insertPathIntoChat(String path) {
+    if (path.trim().isEmpty) return;
+    final quoted = RegExp(r'\s').hasMatch(path) ? '"$path"' : path;
+    final value = _inputCtrl.value;
+    final text = value.text;
+    final sel = value.selection.isValid
+        ? value.selection
+        : TextSelection.collapsed(offset: text.length);
+    final start = sel.start.clamp(0, text.length);
+    final end = sel.end.clamp(start, text.length);
+    final needsLeadingSpace =
+        start > 0 && !RegExp(r'\s').hasMatch(text[start - 1]);
+    final insert = '${needsLeadingSpace ? ' ' : ''}$quoted ';
+    _inputCtrl.value = TextEditingValue(
+      text: text.replaceRange(start, end, insert),
+      selection: TextSelection.collapsed(offset: start + insert.length),
+    );
+    _switchToTab(0);
+    final name = path.split(RegExp(r'[\\/]')).where((e) => e.isNotEmpty).lastOrNull ?? path;
+    _showTopNotice('已引用到输入框：$name');
+  }
+
   void _openRemoteFilesPage({String? initialPath}) {
     final settings = ref.read(settingsProvider);
     final base = httpBaseFromWsUrl(settings.wsUrl);
@@ -4847,7 +4896,173 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           tlsCertSha256: settings.activeHost.tlsCertSha256,
           palette: p,
           initialPath: initialPath,
+          onInsertPath: _insertPathIntoChat,
+          onOpenTerminalHere: _openTerminalAt,
         ),
+      ),
+    );
+  }
+
+  void _openSystemAudioVolumeSheet() {
+    final p = VibeTheme.paletteOf(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: p.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) => Consumer(
+        builder: (ctx, ref, _) {
+          final st = ref.watch(remoteStreamProvider);
+          final ctrl = ref.read(remoteStreamProvider.notifier);
+          final muted = st.systemAudioMuted;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('电脑声音回传',
+                      style: TextStyle(
+                          color: p.text,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  Text(
+                    st.systemAudioActive
+                        ? '正在通过 WebRTC 播放电脑系统声音'
+                        : '等待电脑系统音频流连接…',
+                    style: TextStyle(color: p.muted, fontSize: 12),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                          muted
+                              ? Icons.volume_off_rounded
+                              : Icons.volume_up_rounded,
+                          color: muted ? p.danger : p.accent,
+                        ),
+                        tooltip: muted ? '取消静音' : '静音',
+                        onPressed: () =>
+                            unawaited(ctrl.toggleSystemAudioMute()),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          value: muted ? 0.0 : st.systemAudioVolume,
+                          onChanged: (v) =>
+                              unawaited(ctrl.setSystemAudioVolume(v)),
+                        ),
+                      ),
+                      SizedBox(
+                        width: 44,
+                        child: Text(
+                          muted
+                              ? '静音'
+                              : '${(st.systemAudioVolume * 100).round()}%',
+                          textAlign: TextAlign.right,
+                          style: TextStyle(color: p.text, fontSize: 12.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      icon: Icon(Icons.power_settings_new_rounded,
+                          color: p.danger, size: 18),
+                      label: Text('关闭声音回传',
+                          style: TextStyle(color: p.danger)),
+                      onPressed: () {
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(ctrl.toggleSystemAudio());
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _openTrackpadSettingsSheet() {
+    final p = VibeTheme.paletteOf(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: p.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          void update(double s, double a) {
+            setSheet(() {});
+            setState(() {
+              _trackpadSensitivity = s;
+              _trackpadAcceleration = a;
+            });
+            unawaited(TrackpadPrefs.save(s, a));
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('触控板设置',
+                      style: TextStyle(
+                          color: p.text,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  Text(
+                    '单指移动 · 轻点左键 · 双击 · 长按/双指轻点右键 · 双指滚动 · 轻点后滑动=拖拽',
+                    style: TextStyle(color: p.muted, fontSize: 11.5),
+                  ),
+                  const SizedBox(height: 12),
+                  Text('灵敏度 ${_trackpadSensitivity.toStringAsFixed(1)}',
+                      style: TextStyle(color: p.text, fontSize: 13)),
+                  Slider(
+                    min: TrackpadPrefs.minSensitivity,
+                    max: TrackpadPrefs.maxSensitivity,
+                    divisions: 26,
+                    value: _trackpadSensitivity,
+                    onChanged: (v) => update(v, _trackpadAcceleration),
+                  ),
+                  Text(
+                    '指针加速度 ${_trackpadAcceleration.toStringAsFixed(1)}（0 = 关闭）',
+                    style: TextStyle(color: p.text, fontSize: 13),
+                  ),
+                  Slider(
+                    min: 0.0,
+                    max: TrackpadPrefs.maxAcceleration,
+                    divisions: 25,
+                    value: _trackpadAcceleration,
+                    onChanged: (v) => update(_trackpadSensitivity, v),
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      onPressed: () => update(
+                        TrackpadPrefs.defaultSensitivity,
+                        TrackpadPrefs.defaultAcceleration,
+                      ),
+                      child: const Text('恢复默认'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -5264,6 +5479,40 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             }
                           : null,
                     ),
+                    if (streamState.systemAudioEnabled)
+                      ListTile(
+                        leading: Icon(
+                          streamState.systemAudioMuted
+                              ? Icons.volume_off_rounded
+                              : Icons.tune_rounded,
+                          color: p.accent,
+                        ),
+                        title: Text('回传音量 / 静音',
+                            style: TextStyle(color: p.text, fontSize: 14)),
+                        subtitle: Text(
+                          streamState.systemAudioMuted
+                              ? '已静音'
+                              : '手机播放音量 ${(streamState.systemAudioVolume * 100).round()}%',
+                          style: TextStyle(color: p.muted, fontSize: 11.5),
+                        ),
+                        onTap: () {
+                          Navigator.of(sheetCtx).pop();
+                          _openSystemAudioVolumeSheet();
+                        },
+                      ),
+                    ListTile(
+                      leading: Icon(Icons.mouse_rounded, color: p.accent),
+                      title: Text('触控板设置',
+                          style: TextStyle(color: p.text, fontSize: 14)),
+                      subtitle: Text(
+                        '灵敏度 ${_trackpadSensitivity.toStringAsFixed(1)} · 加速度 ${_trackpadAcceleration.toStringAsFixed(1)}',
+                        style: TextStyle(color: p.muted, fontSize: 11.5),
+                      ),
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        _openTrackpadSettingsSheet();
+                      },
+                    ),
                     ListTile(
                       leading: Icon(Icons.desktop_windows_rounded, color: p.accent),
                       title: Text('切换目标窗口',
@@ -5421,16 +5670,21 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         if (streamState.systemAudioEnabled) ...[
                           _screenPill(
                             p: p,
-                            label: streamState.systemAudioActive
-                                ? '声音:开'
-                                : '声音:待',
-                            active: streamState.systemAudioActive,
-                            icon: Icons.volume_up_rounded,
+                            label: !streamState.systemAudioActive
+                                ? '声音:待'
+                                : (streamState.systemAudioMuted
+                                    ? '声音:静音'
+                                    : '声音:${(streamState.systemAudioVolume * 100).round()}%'),
+                            active: streamState.systemAudioActive &&
+                                !streamState.systemAudioMuted,
+                            icon: streamState.systemAudioMuted
+                                ? Icons.volume_off_rounded
+                                : Icons.volume_up_rounded,
                             textColor: streamState.systemAudioActive
                                 ? p.success
                                 : p.accent,
                             onTap: connected
-                                ? () => unawaited(streamCtrl.toggleSystemAudio())
+                                ? _openSystemAudioVolumeSheet
                                 : null,
                           ),
                           const SizedBox(width: 6),
@@ -5510,6 +5764,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             _ => 'tap',
                           };
                           setState(() => _screenTouchMode = next);
+                          if (next == 'trackpad' && !_trackpadHintShown) {
+                            _trackpadHintShown = true;
+                            _showTopNotice(
+                              '触控板：单指移动 · 轻点左键 · 双击 · 长按/双指轻点右键 · 双指滚动 · 轻点后滑动=拖拽',
+                            );
+                          }
                         },
                       ),
                       const SizedBox(width: 6),
@@ -5850,24 +6110,37 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
               ZoomableViewport(
                 showControls: st.isVideoStreaming,
                 allowPan: !panActive,
-                child: GestureDetector(
+                allowScale: _screenTouchMode != 'trackpad',
+                child: TrackpadSurface(
+                  enabled: _screenTouchMode == 'trackpad' && st.isVideoStreaming,
+                  aspectRatio: st.aspectRatio,
+                  cursor: _trackpadCursor,
+                  sensitivity: _trackpadSensitivity,
+                  acceleration: _trackpadAcceleration,
+                  cursorColor: p.accent,
+                  onFeedback: (kind, pos) => _triggerScreenRipple(
+                    pos,
+                    switch (kind) {
+                      TrackpadFeedback.click => p.accent,
+                      TrackpadFeedback.doubleClick => p.success,
+                      TrackpadFeedback.rightClick => p.warning,
+                      TrackpadFeedback.dragStart => p.danger,
+                    },
+                  ),
+                  onPointer: (ev) => ctrl.sendPointer(
+                    action: ev.action,
+                    button: ev.button,
+                    xNorm: ev.xNorm,
+                    yNorm: ev.yNorm,
+                    deltaX: ev.deltaX,
+                    deltaY: ev.deltaY,
+                  ),
+                  child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTapUp: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') {
-                      final ripplePos = Offset(
-                        r.left + _virtualCursorNorm.dx * r.width,
-                        r.top + _virtualCursorNorm.dy * r.height,
-                      );
-                      _triggerScreenRipple(ripplePos, p.accent);
-                      ctrl.sendPointer(
-                        action: 'click',
-                        xNorm: _virtualCursorNorm.dx,
-                        yNorm: _virtualCursorNorm.dy,
-                      );
-                      return;
-                    }
+                    if (_screenTouchMode == 'trackpad') return;
                     if (!r.contains(d.localPosition)) return;
                     _triggerScreenRipple(d.localPosition, p.accent);
                     ctrl.sendPointer(
@@ -5879,19 +6152,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onDoubleTapDown: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') {
-                      final ripplePos = Offset(
-                        r.left + _virtualCursorNorm.dx * r.width,
-                        r.top + _virtualCursorNorm.dy * r.height,
-                      );
-                      _triggerScreenRipple(ripplePos, p.success);
-                      ctrl.sendPointer(
-                        action: 'double_click',
-                        xNorm: _virtualCursorNorm.dx,
-                        yNorm: _virtualCursorNorm.dy,
-                      );
-                      return;
-                    }
+                    if (_screenTouchMode == 'trackpad') return;
                     if (!r.contains(d.localPosition)) return;
                     _triggerScreenRipple(d.localPosition, p.success);
                     ctrl.sendPointer(
@@ -5903,21 +6164,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onLongPressStart: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') {
-                      HapticFeedback.mediumImpact();
-                      final ripplePos = Offset(
-                        r.left + _virtualCursorNorm.dx * r.width,
-                        r.top + _virtualCursorNorm.dy * r.height,
-                      );
-                      _triggerScreenRipple(ripplePos, p.warning);
-                      ctrl.sendPointer(
-                        action: 'right_click',
-                        button: 'right',
-                        xNorm: _virtualCursorNorm.dx,
-                        yNorm: _virtualCursorNorm.dy,
-                      );
-                      return;
-                    }
+                    if (_screenTouchMode == 'trackpad') return;
                     if (!r.contains(d.localPosition)) return;
                     HapticFeedback.mediumImpact();
                     _triggerScreenRipple(d.localPosition, p.warning);
@@ -5931,20 +6178,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   onSecondaryTapUp: (d) {
                     if (!st.isVideoStreaming) return;
                     final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') {
-                      final ripplePos = Offset(
-                        r.left + _virtualCursorNorm.dx * r.width,
-                        r.top + _virtualCursorNorm.dy * r.height,
-                      );
-                      _triggerScreenRipple(ripplePos, p.warning);
-                      ctrl.sendPointer(
-                        action: 'right_click',
-                        button: 'right',
-                        xNorm: _virtualCursorNorm.dx,
-                        yNorm: _virtualCursorNorm.dy,
-                      );
-                      return;
-                    }
+                    if (_screenTouchMode == 'trackpad') return;
                     if (!r.contains(d.localPosition)) return;
                     _triggerScreenRipple(d.localPosition, p.warning);
                     ctrl.sendPointer(
@@ -5975,30 +6209,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ? (d) {
                           if (!st.isVideoStreaming) return;
                           final r = _fitRect(box, st.aspectRatio);
-                          if (_screenTouchMode == 'trackpad') {
-                            final dxNorm = r.width > 0
-                                ? (d.delta.dx * 1.35) / r.width
-                                : 0.0;
-                            final dyNorm = r.height > 0
-                                ? (d.delta.dy * 1.35) / r.height
-                                : 0.0;
-                            final next = Offset(
-                              (_virtualCursorNorm.dx + dxNorm).clamp(0.0, 1.0),
-                              (_virtualCursorNorm.dy + dyNorm).clamp(0.0, 1.0),
-                            );
-                            setState(() => _virtualCursorNorm = next);
-                            final now = DateTime.now();
-                            if (now.difference(_lastDragMoveAt).inMilliseconds >=
-                                24) {
-                              _lastDragMoveAt = now;
-                              ctrl.sendPointer(
-                                action: 'move',
-                                xNorm: next.dx,
-                                yNorm: next.dy,
-                              );
-                            }
-                            return;
-                          }
+                          if (_screenTouchMode == 'trackpad') return;
                           if (!r.contains(d.localPosition)) return;
                           final xn = (d.localPosition.dx - r.left) / r.width;
                           final yn = (d.localPosition.dy - r.top) / r.height;
@@ -6022,12 +6233,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             if (_scrollAccumY.abs() >= stepPx) {
                               stepY = -(_scrollAccumY / stepPx)
                                   .truncateToDouble();
-                              _scrollAccumY %= stepPx;
+                              _scrollAccumY = _scrollAccumY.remainder(stepPx);
                             }
                             if (_scrollAccumX.abs() >= stepPx) {
                               stepX = -(_scrollAccumX / stepPx)
                                   .truncateToDouble();
-                              _scrollAccumX %= stepPx;
+                              _scrollAccumX = _scrollAccumX.remainder(stepPx);
                             }
                             if (stepX != 0.0 || stepY != 0.0) {
                               ctrl.sendPointer(
@@ -6097,53 +6308,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                             style: TextStyle(color: p.muted, fontSize: 13),
                           ),
                         ),
-                      if (_screenTouchMode == 'trackpad' && st.isVideoStreaming)
-                        Builder(
-                          builder: (_) {
-                            final r = _fitRect(box, st.aspectRatio);
-                            final cx = r.left + _virtualCursorNorm.dx * r.width;
-                            final cy = r.top + _virtualCursorNorm.dy * r.height;
-                            return Stack(
-                              children: [
-                                Positioned(
-                                  left: cx - 10,
-                                  top: cy - 10,
-                                  child: IgnorePointer(
-                                    child: Container(
-                                      width: 20,
-                                      height: 20,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: p.accent.withValues(alpha: 0.25),
-                                        border: Border.all(
-                                          color: Colors.white,
-                                          width: 1.8,
-                                        ),
-                                        boxShadow: [
-                                          BoxShadow(
-                                            color: Colors.black
-                                                .withValues(alpha: 0.45),
-                                            blurRadius: 4,
-                                          ),
-                                        ],
-                                      ),
-                                      child: Center(
-                                        child: Container(
-                                          width: 5,
-                                          height: 5,
-                                          decoration: BoxDecoration(
-                                            color: p.accent,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            );
-                          },
-                        ),
                       if (_tapRipplePos != null)
                         Positioned(
                           left: _tapRipplePos!.dx - 16,
@@ -6179,6 +6343,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         ),
                     ],
                   ),
+                ),
                 ),
               ),
               if (_screenImmersive)
@@ -6334,6 +6499,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             connected: connected,
             palette: p,
             onOpenFiles: () => _openRemoteFilesPage(),
+            isVisible: _tabIndex == 3,
           ),
           const SizedBox(height: 10),
 

@@ -1557,6 +1557,59 @@ ProtocolMessage? parseHostMessage(String rawJson) {
     'window_snapshot' => WindowSnapshotMessage.fromJson(decoded),
     'draft_update' => DraftUpdateMessage.fromJson(decoded),
     'pointer_feedback' => PointerFeedbackMessage.fromJson(decoded),
+    'host_alert' => HostAlertMessage.fromJson(decoded),
     _ => null,
   };
+}
+
+/// Unsolicited Host push: a host resource threshold (disk / memory / GPU) was crossed.
+class HostAlertMessage extends ProtocolMessage {
+  const HostAlertMessage({
+    required this.key,
+    this.level = 'warning',
+    required this.title,
+    this.body = '',
+    this.value,
+    this.threshold,
+    super.requestId,
+    super.timestamp,
+  });
+
+  /// Stable alert key, e.g. `disk`, `mem`, `gpu0_temp`, `gpu0_mem`.
+  final String key;
+
+  /// `warning` | `critical`.
+  final String level;
+  final String title;
+  final String body;
+  final double? value;
+  final double? threshold;
+
+  bool get isCritical => level == 'critical';
+
+  @override
+  String get type => 'host_alert';
+
+  factory HostAlertMessage.fromJson(Map<String, dynamic> json) =>
+      HostAlertMessage(
+        key: (json['key'] as String?) ?? '',
+        level: (json['level'] as String?) ?? 'warning',
+        title: (json['title'] as String?) ?? '',
+        body: (json['body'] as String?) ?? '',
+        value: (json['value'] as num?)?.toDouble(),
+        threshold: (json['threshold'] as num?)?.toDouble(),
+        requestId: json['request_id'] as String?,
+        timestamp: (json['timestamp'] as num?)?.toInt(),
+      );
+
+  @override
+  Map<String, dynamic> toJson() => {
+        ...envelope(),
+        'key': key,
+        'level': level,
+        'title': title,
+        'body': body,
+        'value': value,
+        'threshold': threshold,
+      };
 }

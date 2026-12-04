@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:record/record.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_settings.dart';
 import '../../core/vibe_socket_client.dart';
@@ -46,6 +47,8 @@ class RemoteStreamState {
     this.monitorCount = 1,
     this.systemAudioEnabled = false,
     this.systemAudioActive = false,
+    this.systemAudioVolume = 1.0,
+    this.systemAudioMuted = false,
   });
 
   final StreamPhase phase;
@@ -70,6 +73,8 @@ class RemoteStreamState {
   final int monitorCount;
   final bool systemAudioEnabled;
   final bool systemAudioActive;
+  final double systemAudioVolume; // 0.0 - 1.0 playback gain on this phone
+  final bool systemAudioMuted;
 
   String get qualityPresetLabel => switch (qualityPreset) {
         'eco' => '省流',
@@ -113,6 +118,8 @@ class RemoteStreamState {
     int? monitorCount,
     bool? systemAudioEnabled,
     bool? systemAudioActive,
+    double? systemAudioVolume,
+    bool? systemAudioMuted,
   }) {
     return RemoteStreamState(
       phase: phase ?? this.phase,
@@ -141,6 +148,8 @@ class RemoteStreamState {
       monitorCount: monitorCount ?? this.monitorCount,
       systemAudioEnabled: systemAudioEnabled ?? this.systemAudioEnabled,
       systemAudioActive: systemAudioActive ?? this.systemAudioActive,
+      systemAudioVolume: systemAudioVolume ?? this.systemAudioVolume,
+      systemAudioMuted: systemAudioMuted ?? this.systemAudioMuted,
     );
   }
 }
@@ -148,6 +157,7 @@ class RemoteStreamState {
 class RemoteStreamController extends StateNotifier<RemoteStreamState> {
   RemoteStreamController(this._ref) : super(const RemoteStreamState()) {
     unawaited(_initRenderer());
+    unawaited(_loadSystemAudioPrefs());
     _msgSub = _client.messages.listen(_onHostMessage);
     _binSub = _client.binaryMessages.listen(_onBinaryFrame);
     _connSub = _client.stateStream.listen((snap) {
@@ -195,6 +205,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
 
   RTCPeerConnection? _pc;
   RTCDataChannel? _inputDc;
+  MediaStreamTrack? _remoteAudioTrack;
   StreamSubscription<Uint8List>? _micPcmSub;
 
   StreamSubscription<ProtocolMessage>? _msgSub;
@@ -267,6 +278,67 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
     if (state.isStreaming || state.phase == StreamPhase.starting) {
       await startStream(overrideTransport: nextTransport);
     }
+  }
+
+  /// Phone-side playback gain for PC system audio (0.0 – 1.0), persisted.
+  Future<void> setSystemAudioVolume(double volume) async {
+    final v = volume.clamp(0.0, 1.0).toDouble();
+    state = state.copyWith(
+      systemAudioVolume: v,
+      systemAudioMuted: v <= 0.001,
+    );
+    await _applySystemAudioOutput();
+    await _persistSystemAudioPrefs();
+  }
+
+  Future<void> toggleSystemAudioMute() async {
+    final muted = !state.systemAudioMuted;
+    state = state.copyWith(
+      systemAudioMuted: muted,
+      systemAudioVolume:
+          !muted && state.systemAudioVolume <= 0.001 ? 0.6 : null,
+    );
+    await _applySystemAudioOutput();
+    await _persistSystemAudioPrefs();
+  }
+
+  Future<void> _applySystemAudioOutput() async {
+    final track = _remoteAudioTrack;
+    if (track == null) return;
+    final muted = state.systemAudioMuted || state.systemAudioVolume <= 0.001;
+    try {
+      track.enabled = !muted;
+    } catch (_) {}
+    if (!muted) {
+      try {
+        // flutter_webrtc expects 0–10 on Android; values above 1 amplify.
+        await Helper.setVolume(state.systemAudioVolume * 10.0, track);
+      } catch (_) {}
+    }
+  }
+
+  static const String _sysAudioVolumeKey = 'vh_sys_audio_volume_v1';
+  static const String _sysAudioMutedKey = 'vh_sys_audio_muted_v1';
+
+  Future<void> _persistSystemAudioPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_sysAudioVolumeKey, state.systemAudioVolume);
+      await prefs.setBool(_sysAudioMutedKey, state.systemAudioMuted);
+    } catch (_) {}
+  }
+
+  Future<void> _loadSystemAudioPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.getDouble(_sysAudioVolumeKey);
+      final m = prefs.getBool(_sysAudioMutedKey);
+      if (!mounted) return;
+      state = state.copyWith(
+        systemAudioVolume: v?.clamp(0.0, 1.0).toDouble(),
+        systemAudioMuted: m,
+      );
+    } catch (_) {}
   }
 
   Future<void> cycleQualityPreset() async {
@@ -836,10 +908,12 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
       if (event.track.kind == 'video') {
         unawaited(_attachVideoTrack(event));
       } else if (event.track.kind == 'audio') {
+        _remoteAudioTrack = event.track;
         unawaited(() async {
           try {
             await Helper.setSpeakerphoneOn(true);
           } catch (_) {}
+          await _applySystemAudioOutput();
         }());
       }
     };
@@ -929,6 +1003,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
       await _pc?.close();
     } catch (_) {}
     _pc = null;
+    _remoteAudioTrack = null;
 
     if (_rendererReady) {
       renderer.srcObject = null;
