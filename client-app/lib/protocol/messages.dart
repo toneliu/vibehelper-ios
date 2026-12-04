@@ -730,6 +730,44 @@ class InputKeyMessage extends ProtocolMessage {
       };
 }
 
+class PointerFeedbackMessage extends ProtocolMessage {
+  const PointerFeedbackMessage({
+    this.textInput = false,
+    this.reason = '',
+    this.xNorm = 0.0,
+    this.yNorm = 0.0,
+    super.requestId,
+    super.timestamp,
+  });
+
+  final bool textInput;
+  final String reason;
+  final double xNorm;
+  final double yNorm;
+
+  @override
+  String get type => 'pointer_feedback';
+
+  factory PointerFeedbackMessage.fromJson(Map<String, dynamic> json) =>
+      PointerFeedbackMessage(
+        textInput: json['text_input'] as bool? ?? false,
+        reason: (json['reason'] as String?) ?? '',
+        xNorm: (json['x_norm'] as num?)?.toDouble() ?? 0.0,
+        yNorm: (json['y_norm'] as num?)?.toDouble() ?? 0.0,
+        requestId: json['request_id'] as String?,
+        timestamp: (json['timestamp'] as num?)?.toInt(),
+      );
+
+  @override
+  Map<String, dynamic> toJson() => {
+        ...envelope(),
+        'text_input': textInput,
+        'reason': reason,
+        'x_norm': xNorm,
+        'y_norm': yNorm,
+      };
+}
+
 class AudioBridgeStartMessage extends ProtocolMessage {
   const AudioBridgeStartMessage({
     this.transport = 'webrtc_audio',
@@ -1486,6 +1524,7 @@ ProtocolMessage? parseHostMessage(String rawJson) {
     'window_content' => WindowContentMessage.fromJson(decoded),
     'window_snapshot' => WindowSnapshotMessage.fromJson(decoded),
     'draft_update' => DraftUpdateMessage.fromJson(decoded),
+    'pointer_feedback' => PointerFeedbackMessage.fromJson(decoded),
     _ => null,
   };
 }

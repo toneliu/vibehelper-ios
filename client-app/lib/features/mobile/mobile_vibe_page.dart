@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -11,6 +12,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../core/app_build_info.dart';
 import '../../core/app_settings.dart';
 import '../../core/overlay_notifier.dart';
+import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
 import '../../core/vibe_socket_client.dart';
 import '../../core/zoomable_viewport.dart';
@@ -75,6 +77,22 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
   int _tabIndex = 0; // 0: 对话, 1: 控屏, 2: 终端, 3: 主机, 4: 我的
   int _screenSubMode = 1; // 0: 静态快照, 1: 实时画面
+  final TextEditingController _screenInputCtrl = TextEditingController();
+  final FocusNode _screenInputFocus = FocusNode();
+  StreamSubscription<PointerFeedbackMessage>? _pointerFeedbackSub;
+  bool _screenKeyboardOpen = false;
+  bool _screenAutoIme = true;
+  String _screenTouchMode = 'tap'; // 'tap' | 'scroll' | 'drag'
+  bool _screenImmersive = false;
+  bool _screenLandscape = false;
+  bool _screenShowShortcutBar = true;
+  Offset? _tapRipplePos;
+  Color _tapRippleColor = const Color(0xFF4F7CFF);
+  int _tapRippleSeq = 0;
+  Timer? _tapRippleTimer;
+  DateTime _lastDragMoveAt = DateTime.fromMillisecondsSinceEpoch(0);
+  double _scrollAccumX = 0.0;
+  double _scrollAccumY = 0.0;
   bool _showPlusMenu = false;
   bool _uploadingFile = false;
   bool _holdingMic = false;
@@ -110,6 +128,15 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     WidgetsBinding.instance.addObserver(this);
     _inputCtrl.addListener(_onInputControllerChanged);
     _msgSub = ref.read(socketClientProvider).messages.listen(_onHostMessage);
+    _pointerFeedbackSub = ref
+        .read(remoteStreamProvider.notifier)
+        .pointerFeedbackStream
+        .listen((fb) {
+      if (!mounted || _tabIndex != 1 || !_screenAutoIme) return;
+      if (fb.textInput && !_screenKeyboardOpen) {
+        _openRemoteKeyboard();
+      }
+    });
     OverlayNotifier.setActionHandler((action) {
       if (!mounted) return;
       if (action == 'overlay_closed') {
@@ -567,13 +594,23 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     WidgetsBinding.instance.removeObserver(this);
     _pauseSendTimer?.cancel();
     _draftSyncDebounce?.cancel();
+    _tapRippleTimer?.cancel();
     _topToastTimer?.cancel();
     _topToastEntry?.remove();
     _topToastEntry = null;
     unawaited(_msgSub?.cancel());
+    unawaited(_pointerFeedbackSub?.cancel());
+    if (_screenLandscape) {
+      unawaited(SystemChrome.setPreferredOrientations(const []));
+    }
+    if (_screenImmersive) {
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
     _inputCtrl.removeListener(_onInputControllerChanged);
     _inputCtrl.dispose();
     _inputFocus.dispose();
+    _screenInputCtrl.dispose();
+    _screenInputFocus.dispose();
     super.dispose();
   }
 
@@ -1105,7 +1142,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     setState(() {
       _tabIndex = nextTab;
       if (nextTab != 0) _showPlusMenu = false;
+      if (nextTab != 1) {
+        _screenKeyboardOpen = false;
+        _screenImmersive = false;
+        _screenLandscape = false;
+      }
     });
+    if (nextTab != 1) {
+      _screenInputFocus.unfocus();
+      unawaited(SystemChrome.setPreferredOrientations(const []));
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
 
     final connected =
         ref.read(socketSnapshotProvider).valueOrNull?.isConnected ?? false;
@@ -1857,6 +1904,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           child: Column(
             children: [
               // 1. Minimalist Top Header: [=] | [Session Title ▾] | [● Host · RTT]
+              if (!(_tabIndex == 1 && _screenImmersive))
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
                 child: Row(
@@ -2249,6 +2297,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       connected: connected,
                       contentState: contentState,
                       streamState: streamState,
+                      hostOs: connSnap.hostInfo?.os ?? '',
                     ),
                     RemoteTerminalView(
                       wsUrl: settings.wsUrl,
@@ -2279,7 +2328,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           ),
         ),
       ),
-      bottomNavigationBar: _buildBottomNavBar(p),
+      bottomNavigationBar:
+          (_tabIndex == 1 && _screenImmersive) ? null : _buildBottomNavBar(p),
     );
   }
 
@@ -4692,130 +4742,782 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   }
 
   // ---------------------------------------------------------------------------
-  // Tab 1: 控屏 (Live Stream / Snapshot + ZoomableViewport)
+  // Tab 1: 控屏 (Live Stream / Snapshot + ZoomableViewport + Remote IME Dock)
   // ---------------------------------------------------------------------------
+
+  void _openRemoteKeyboard() {
+    if (!_screenKeyboardOpen) {
+      setState(() => _screenKeyboardOpen = true);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _screenKeyboardOpen) {
+        _screenInputFocus.requestFocus();
+        unawaited(SystemChannels.textInput.invokeMethod('TextInput.show'));
+      }
+    });
+  }
+
+  void _closeRemoteKeyboard() {
+    _screenInputFocus.unfocus();
+    if (_screenKeyboardOpen) {
+      setState(() => _screenKeyboardOpen = false);
+    }
+  }
+
+  void _triggerScreenRipple(Offset localPos, Color color) {
+    _tapRippleTimer?.cancel();
+    setState(() {
+      _tapRipplePos = localPos;
+      _tapRippleColor = color;
+      _tapRippleSeq += 1;
+    });
+    _tapRippleTimer = Timer(const Duration(milliseconds: 380), () {
+      if (mounted) {
+        setState(() => _tapRipplePos = null);
+      }
+    });
+  }
+
+  Future<void> _setScreenLandscape(bool enable) async {
+    setState(() => _screenLandscape = enable);
+    if (enable) {
+      await SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    } else {
+      await SystemChrome.setPreferredOrientations(const []);
+    }
+  }
+
+  Future<void> _setScreenImmersive(bool enable) async {
+    setState(() => _screenImmersive = enable);
+    await SystemChrome.setEnabledSystemUIMode(
+      enable ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+    );
+  }
+
+  void _submitRemoteImeText({required bool autoEnter}) {
+    final streamCtrl = ref.read(remoteStreamProvider.notifier);
+    final text = _screenInputCtrl.text;
+    if (text.isEmpty) {
+      if (autoEnter) {
+        HapticFeedback.selectionClick();
+        streamCtrl.sendRemoteKey('enter');
+      }
+      return;
+    }
+    HapticFeedback.lightImpact();
+    streamCtrl.sendRemoteText(text, autoEnter: autoEnter);
+    _screenInputCtrl.clear();
+  }
+
+  Future<void> _openRemoteClipboardSheet(VibePalette p) async {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null) {
+      _showTopNotice('当前未连接到有效的宿主机地址', isError: true);
+      return;
+    }
+    final ctrl = TextEditingController();
+    var loading = true;
+    var busy = false;
+    String? errMsg;
+
+    Future<void> fetchPcClipboard(
+      StateSetter setModalState,
+      BuildContext sheetCtx,
+    ) async {
+      setModalState(() {
+        loading = true;
+        errMsg = null;
+      });
+      final client = createPinnedHttpClient(
+        pinnedCertSha256: settings.activeHost.tlsCertSha256,
+        connectionTimeout: const Duration(seconds: 4),
+      );
+      try {
+        final uri = Uri.parse('$base/api/clipboard');
+        final req = await client.getUrl(uri);
+        applyAuthHeaders(req, settings.token);
+        final resp = await req.close().timeout(const Duration(seconds: 5));
+        final body = await utf8.decoder.bind(resp).join();
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (!sheetCtx.mounted) return;
+        if (resp.statusCode == 200 && decoded['ok'] == true) {
+          ctrl.text = (decoded['text'] as String?) ?? '';
+        } else {
+          errMsg = (decoded['message'] as String?) ?? '读取失败 (${resp.statusCode})';
+        }
+      } catch (e) {
+        errMsg = '读取失败: $e';
+      } finally {
+        client.close(force: true);
+        if (sheetCtx.mounted) {
+          setModalState(() => loading = false);
+        }
+      }
+    }
+
+    Future<void> pushPcClipboard(
+      StateSetter setModalState, {
+      required bool autoPaste,
+      required BuildContext sheetCtx,
+    }) async {
+      setModalState(() {
+        busy = true;
+        errMsg = null;
+      });
+      final client = createPinnedHttpClient(
+        pinnedCertSha256: settings.activeHost.tlsCertSha256,
+        connectionTimeout: const Duration(seconds: 4),
+      );
+      try {
+        final uri = Uri.parse('$base/api/clipboard');
+        final req = await client.postUrl(uri);
+        applyAuthHeaders(req, settings.token);
+        req.headers.contentType = ContentType.json;
+        req.write(jsonEncode({'text': ctrl.text, 'auto_paste': autoPaste}));
+        final resp = await req.close().timeout(const Duration(seconds: 5));
+        final body = await utf8.decoder.bind(resp).join();
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (!sheetCtx.mounted) return;
+        if (resp.statusCode == 200 && decoded['ok'] == true) {
+          Navigator.of(sheetCtx).pop();
+          _showTopNotice(autoPaste ? '已同步并粘贴到电脑光标处' : '已写入电脑剪贴板');
+        } else {
+          setModalState(() {
+            errMsg = (decoded['message'] as String?) ?? '写入失败 (${resp.statusCode})';
+          });
+        }
+      } catch (e) {
+        if (sheetCtx.mounted) {
+          setModalState(() => errMsg = '写入失败: $e');
+        }
+      } finally {
+        client.close(force: true);
+        if (sheetCtx.mounted) {
+          setModalState(() => busy = false);
+        }
+      }
+    }
+
+    var startedLoad = false;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: p.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            if (!startedLoad) {
+              startedLoad = true;
+              unawaited(fetchPcClipboard(setModalState, ctx));
+            }
+            return SafeArea(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  14,
+                  16,
+                  16 + MediaQuery.of(ctx).viewInsets.bottom,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.content_paste_rounded, size: 18, color: p.accent),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '电脑 ↔ 手机剪贴板互通',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: p.text,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: loading
+                              ? null
+                              : () => unawaited(fetchPcClipboard(setModalState, ctx)),
+                          icon: Icon(Icons.refresh_rounded, size: 19, color: p.muted),
+                          tooltip: '刷新电脑剪贴板',
+                        ),
+                      ],
+                    ),
+                    if (errMsg != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        errMsg!,
+                        style: TextStyle(fontSize: 12, color: p.danger),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: ctrl,
+                      maxLines: 5,
+                      minLines: 3,
+                      style: TextStyle(fontSize: 13, color: p.text),
+                      decoration: InputDecoration(
+                        hintText: loading ? '正在读取电脑剪贴板...' : '输入或粘贴要发送到电脑的内容',
+                        hintStyle: TextStyle(color: p.muted, fontSize: 12.5),
+                        filled: true,
+                        fillColor: p.bg,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide(color: p.border),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(text: ctrl.text));
+                            if (sheetCtx.mounted) {
+                              _showTopNotice('已复制到手机剪贴板');
+                            }
+                          },
+                          icon: const Icon(Icons.copy_rounded, size: 15),
+                          label: const Text('复制到手机', style: TextStyle(fontSize: 12)),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final data = await Clipboard.getData(Clipboard.kTextPlain);
+                            if (data?.text != null) {
+                              setModalState(() => ctrl.text = data!.text!);
+                            }
+                          },
+                          icon: const Icon(Icons.smartphone_rounded, size: 15),
+                          label: const Text('读手机剪贴板', style: TextStyle(fontSize: 12)),
+                        ),
+                        FilledButton.tonal(
+                          onPressed: busy
+                              ? null
+                              : () => unawaited(
+                                    pushPcClipboard(
+                                      setModalState,
+                                      autoPaste: false,
+                                      sheetCtx: sheetCtx,
+                                    ),
+                                  ),
+                          child: const Text('写入电脑', style: TextStyle(fontSize: 12)),
+                        ),
+                        FilledButton.icon(
+                          onPressed: busy
+                              ? null
+                              : () => unawaited(
+                                    pushPcClipboard(
+                                      setModalState,
+                                      autoPaste: true,
+                                      sheetCtx: sheetCtx,
+                                    ),
+                                  ),
+                          icon: const Icon(Icons.send_rounded, size: 14),
+                          label: const Text('粘贴到光标', style: TextStyle(fontSize: 12)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    ctrl.dispose();
+  }
+
+  void _openRemoteMoreSheet({
+    required VibePalette p,
+    required RemoteStreamState streamState,
+    required RemoteStreamController streamCtrl,
+    required String hostOs,
+    required bool connected,
+  }) {
+    unawaited(
+      showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: p.panel,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (sheetCtx) {
+          return StatefulBuilder(
+            builder: (ctx, setModalState) {
+              final osLow = hostOs.toLowerCase();
+              final isWin = osLow.contains('win');
+              return SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SwitchListTile(
+                      value: _screenAutoIme,
+                      activeColor: p.accent,
+                      secondary: Icon(Icons.keyboard_alt_rounded, color: p.accent),
+                      title: Text('点击输入框自动弹出键盘',
+                          style: TextStyle(color: p.text, fontSize: 14)),
+                      subtitle: Text('检测到远程光标处于文本框或终端时自动拉起手机输入法',
+                          style: TextStyle(color: p.muted, fontSize: 11.5)),
+                      onChanged: (v) {
+                        setState(() => _screenAutoIme = v);
+                        setModalState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      value: _screenShowShortcutBar,
+                      activeColor: p.accent,
+                      secondary: Icon(Icons.view_week_rounded, color: p.accent),
+                      title: Text('常驻快捷按键条',
+                          style: TextStyle(color: p.text, fontSize: 14)),
+                      subtitle: Text('在控屏底部展示 Esc/Tab/方向键/Ctrl+C 等常用组合键',
+                          style: TextStyle(color: p.muted, fontSize: 11.5)),
+                      onChanged: (v) {
+                        setState(() => _screenShowShortcutBar = v);
+                        setModalState(() {});
+                      },
+                    ),
+                    ListTile(
+                      leading: Icon(
+                        streamState.audioBridgeActive
+                            ? Icons.settings_voice_rounded
+                            : Icons.mic_external_on_rounded,
+                        color: streamState.audioBridgeActive
+                            ? p.danger
+                            : p.accent,
+                      ),
+                      title: Text(
+                        streamState.audioBridgeActive ? '关闭虚拟麦直传' : '开启虚拟麦直传',
+                        style: TextStyle(color: p.text, fontSize: 14),
+                      ),
+                      subtitle: Text('将手机麦克风实时推送至电脑虚拟声卡',
+                          style: TextStyle(color: p.muted, fontSize: 11.5)),
+                      onTap: connected
+                          ? () {
+                              Navigator.of(sheetCtx).pop();
+                              unawaited(streamCtrl.toggleAudioBridge());
+                            }
+                          : null,
+                    ),
+                    ListTile(
+                      leading: Icon(Icons.desktop_windows_rounded, color: p.accent),
+                      title: Text('切换目标窗口',
+                          style: TextStyle(color: p.text, fontSize: 14)),
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        _openWindowPickerSheet();
+                      },
+                    ),
+                    ListTile(
+                      leading: Icon(Icons.lock_outline_rounded, color: p.warning),
+                      title: Text(isWin ? '锁定电脑屏幕 (Win+L)' : '锁定电脑屏幕 (Ctrl+Alt+L)',
+                          style: TextStyle(color: p.text, fontSize: 14)),
+                      onTap: connected
+                          ? () {
+                              Navigator.of(sheetCtx).pop();
+                              streamCtrl.sendRemoteKey(
+                                'l',
+                                modifiers: isWin
+                                    ? const ['meta']
+                                    : const ['ctrl', 'alt'],
+                              );
+                              _showTopNotice('已发送锁屏快捷键');
+                            }
+                          : null,
+                    ),
+                    const SizedBox(height: 6),
+                  ],
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
 
   Widget _buildScreenTab({
     required VibePalette p,
     required bool connected,
     required WindowContentState contentState,
     required RemoteStreamState streamState,
+    required String hostOs,
   }) {
     final contentCtrl = ref.read(windowContentProvider.notifier);
     final streamCtrl = ref.read(remoteStreamProvider.notifier);
+    final modeLabel = switch (_screenTouchMode) {
+      'scroll' => '滚轮',
+      'drag' => '拖拽',
+      _ => '点击',
+    };
 
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _screenPill(
-                  p: p,
-                  label: '实时画面',
-                  active: _screenSubMode == 1,
-                  onTap: () {
-                    setState(() => _screenSubMode = 1);
-                    if (connected) {
-                      unawaited(streamCtrl.startStream(overrideMode: 'window'));
-                    }
-                  },
-                ),
-                const SizedBox(width: 6),
-                _screenPill(
-                  p: p,
-                  label: '静态快照',
-                  active: _screenSubMode == 0,
-                  onTap: () {
-                    setState(() => _screenSubMode = 0);
-                    if (streamState.isStreaming) {
-                      unawaited(streamCtrl.stopStream());
-                    }
-                    if (connected) {
-                      unawaited(contentCtrl.fetchSnapshot());
-                    }
-                  },
-                ),
-                const SizedBox(width: 8),
-                if (_screenSubMode == 1) ...[
-                  if (streamState.isWsVideo) ...[
+        if (!_screenImmersive)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _screenPill(
+                    p: p,
+                    label: '实时画面',
+                    active: _screenSubMode == 1,
+                    onTap: () {
+                      setState(() => _screenSubMode = 1);
+                      if (connected) {
+                        unawaited(streamCtrl.startStream(overrideMode: 'window'));
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  _screenPill(
+                    p: p,
+                    label: '静态快照',
+                    active: _screenSubMode == 0,
+                    onTap: () {
+                      setState(() => _screenSubMode = 0);
+                      if (streamState.isStreaming) {
+                        unawaited(streamCtrl.stopStream());
+                      }
+                      if (connected) {
+                        unawaited(contentCtrl.fetchSnapshot());
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  if (_screenSubMode == 1) ...[
+                    if (streamState.isWsVideo) ...[
+                      _screenPill(
+                        p: p,
+                        label: '画质:${streamState.qualityPresetLabel}',
+                        active: false,
+                        textColor: p.success,
+                        onTap: connected
+                            ? () => unawaited(streamCtrl.cycleQualityPreset())
+                            : null,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     _screenPill(
                       p: p,
-                      label: '画质:${streamState.qualityPresetLabel}',
+                      label: streamState.isWsVideo ? 'WS极速流' : 'WebRTC',
                       active: false,
-                      textColor: p.success,
+                      textColor: p.accent,
                       onTap: connected
-                          ? () => unawaited(streamCtrl.cycleQualityPreset())
+                          ? () {
+                              final next = streamState.transport == 'ws_mjpeg'
+                                  ? 'webrtc'
+                                  : 'ws_mjpeg';
+                              unawaited(
+                                streamCtrl.startStream(overrideTransport: next),
+                              );
+                            }
+                          : null,
+                    ),
+                    const SizedBox(width: 6),
+                    _screenPill(
+                      p: p,
+                      label: streamState.mode == 'screen' ? '整屏' : '单窗',
+                      active: false,
+                      onTap: connected
+                          ? () {
+                              final next = streamState.mode == 'screen'
+                                  ? 'window'
+                                  : 'screen';
+                              unawaited(
+                                streamCtrl.startStream(overrideMode: next),
+                              );
+                            }
                           : null,
                     ),
                     const SizedBox(width: 6),
                   ],
                   _screenPill(
                     p: p,
-                    label: streamState.isWsVideo ? 'WS极速流' : 'WebRTC',
+                    label: '刷新',
                     active: false,
                     textColor: p.accent,
                     onTap: connected
                         ? () {
-                            final next = streamState.transport == 'ws_mjpeg'
-                                ? 'webrtc'
-                                : 'ws_mjpeg';
-                            unawaited(
-                              streamCtrl.startStream(overrideTransport: next),
-                            );
+                            if (_screenSubMode == 0) {
+                              unawaited(contentCtrl.fetchSnapshot());
+                            } else {
+                              unawaited(streamCtrl.startStream(
+                                overrideMode: streamState.mode,
+                              ));
+                            }
                           }
                         : null,
                   ),
-                  const SizedBox(width: 6),
-                  _screenPill(
-                    p: p,
-                    label: streamState.mode == 'screen' ? '全屏' : '单窗',
-                    active: false,
-                    onTap: connected
-                        ? () {
-                            final next = streamState.mode == 'screen'
-                                ? 'window'
-                                : 'screen';
-                            unawaited(
-                              streamCtrl.startStream(overrideMode: next),
-                            );
-                          }
-                        : null,
-                  ),
-                  const SizedBox(width: 6),
                 ],
-                _screenPill(
-                  p: p,
-                  label: '刷新',
-                  active: false,
-                  textColor: p.accent,
-                  onTap: connected
-                      ? () {
-                          if (_screenSubMode == 0) {
-                            unawaited(contentCtrl.fetchSnapshot());
-                          } else {
-                            unawaited(streamCtrl.startStream(
-                              overrideMode: streamState.mode,
-                            ));
-                          }
-                        }
-                      : null,
-                ),
-              ],
+              ),
             ),
           ),
-        ),
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+            padding: _screenImmersive
+                ? EdgeInsets.zero
+                : const EdgeInsets.fromLTRB(14, 0, 14, 6),
             child: _screenSubMode == 0
                 ? _buildSnapshotViewer(p, contentState, contentCtrl)
                 : _buildWebRtcViewer(p, streamState, streamCtrl),
           ),
         ),
+        if (_screenShowShortcutBar || _screenKeyboardOpen)
+          _buildRemoteShortcutBar(p: p, connected: connected, streamCtrl: streamCtrl),
+        if (_screenKeyboardOpen)
+          _buildRemoteImeInputBar(p: p, connected: connected, streamCtrl: streamCtrl),
+        if (!_screenImmersive || _screenKeyboardOpen)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  _screenPill(
+                    p: p,
+                    label: _screenKeyboardOpen ? '键盘(开)' : '键盘',
+                    active: _screenKeyboardOpen,
+                    icon: Icons.keyboard_rounded,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      if (_screenKeyboardOpen) {
+                        _closeRemoteKeyboard();
+                      } else {
+                        _openRemoteKeyboard();
+                      }
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  _screenPill(
+                    p: p,
+                    label: '模式:$modeLabel',
+                    active: _screenTouchMode != 'tap',
+                    icon: _screenTouchMode == 'scroll'
+                        ? Icons.swap_vert_rounded
+                        : (_screenTouchMode == 'drag'
+                            ? Icons.open_with_rounded
+                            : Icons.touch_app_rounded),
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      final next = switch (_screenTouchMode) {
+                        'tap' => 'scroll',
+                        'scroll' => 'drag',
+                        _ => 'tap',
+                      };
+                      setState(() => _screenTouchMode = next);
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  _screenPill(
+                    p: p,
+                    label: '剪贴板',
+                    active: false,
+                    icon: Icons.content_paste_rounded,
+                    onTap: connected
+                        ? () => unawaited(_openRemoteClipboardSheet(p))
+                        : null,
+                  ),
+                  const SizedBox(width: 6),
+                  _screenPill(
+                    p: p,
+                    label: _screenLandscape ? '竖屏' : '横屏',
+                    active: _screenLandscape,
+                    icon: Icons.screen_rotation_rounded,
+                    onTap: () => unawaited(_setScreenLandscape(!_screenLandscape)),
+                  ),
+                  const SizedBox(width: 6),
+                  _screenPill(
+                    p: p,
+                    label: _screenImmersive ? '退出全屏' : '沉浸全屏',
+                    active: _screenImmersive,
+                    icon: _screenImmersive
+                        ? Icons.fullscreen_exit_rounded
+                        : Icons.fullscreen_rounded,
+                    onTap: () => unawaited(_setScreenImmersive(!_screenImmersive)),
+                  ),
+                  const SizedBox(width: 6),
+                  _screenPill(
+                    p: p,
+                    label: '更多',
+                    active: false,
+                    icon: Icons.tune_rounded,
+                    onTap: () => _openRemoteMoreSheet(
+                      p: p,
+                      streamState: streamState,
+                      streamCtrl: streamCtrl,
+                      hostOs: hostOs,
+                      connected: connected,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
       ],
+    );
+  }
+
+  Widget _buildRemoteShortcutBar({
+    required VibePalette p,
+    required bool connected,
+    required RemoteStreamController streamCtrl,
+  }) {
+    const shortcuts = <(String, String, List<String>)>[
+      ('Esc', 'esc', []),
+      ('Tab', 'tab', []),
+      ('⌫', 'backspace', []),
+      ('↵', 'enter', []),
+      ('↑', 'up', []),
+      ('↓', 'down', []),
+      ('←', 'left', []),
+      ('→', 'right', []),
+      ('Ctrl+C', 'c', ['ctrl']),
+      ('Ctrl+V', 'v', ['ctrl']),
+      ('Ctrl+Z', 'z', ['ctrl']),
+      ('Ctrl+A', 'a', ['ctrl']),
+      ('Ctrl+S', 's', ['ctrl']),
+      ('Ctrl+W', 'w', ['ctrl']),
+      ('Alt+Tab', 'tab', ['alt']),
+      ('Win', 'meta', []),
+    ];
+
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: shortcuts.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 6),
+        itemBuilder: (_, idx) {
+          final (label, keyName, mods) = shortcuts[idx];
+          return InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: connected
+                ? () {
+                    HapticFeedback.selectionClick();
+                    streamCtrl.sendRemoteKey(keyName, modifiers: mods);
+                  }
+                : null,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: p.panel,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: p.border),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  fontFamily: 'monospace',
+                  color: connected ? p.text : p.muted,
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildRemoteImeInputBar({
+    required VibePalette p,
+    required bool connected,
+    required RemoteStreamController streamCtrl,
+  }) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(14, 6, 14, 2),
+      padding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
+      decoration: BoxDecoration(
+        color: p.panel,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: p.accent.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _screenInputCtrl,
+              focusNode: _screenInputFocus,
+              minLines: 1,
+              maxLines: 3,
+              textInputAction: TextInputAction.send,
+              style: TextStyle(fontSize: 13.5, color: p.text),
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+                hintText: '输入中英文或语音转文字，点发送键输入到电脑光标处',
+                hintStyle: TextStyle(color: p.muted, fontSize: 12),
+                border: InputBorder.none,
+              ),
+              onSubmitted: (_) => _submitRemoteImeText(autoEnter: true),
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '退格',
+            onPressed: connected
+                ? () {
+                    final txt = _screenInputCtrl.text;
+                    if (txt.isEmpty) {
+                      streamCtrl.sendRemoteKey('backspace');
+                    } else {
+                      final chars = txt.characters.toList();
+                      chars.removeLast();
+                      _screenInputCtrl.text = chars.join();
+                    }
+                  }
+                : null,
+            icon: Icon(Icons.backspace_outlined, size: 18, color: p.muted),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: connected && _screenInputCtrl.text.isNotEmpty
+                ? () => _submitRemoteImeText(autoEnter: false)
+                : (connected
+                    ? () => _submitRemoteImeText(autoEnter: false)
+                    : null),
+            child: const Text('输入', style: TextStyle(fontSize: 12)),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              backgroundColor: p.accent,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              minimumSize: const Size(0, 32),
+            ),
+            onPressed: connected ? () => _submitRemoteImeText(autoEnter: true) : null,
+            child: const Text('发送↵', style: TextStyle(fontSize: 12)),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '收起键盘',
+            onPressed: _closeRemoteKeyboard,
+            icon: Icon(Icons.keyboard_hide_rounded, size: 18, color: p.muted),
+          ),
+        ],
+      ),
     );
   }
 
@@ -4824,25 +5526,36 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     required String label,
     required bool active,
     Color? textColor,
+    IconData? icon,
     VoidCallback? onTap,
   }) {
+    final fg = active ? Colors.white : (textColor ?? p.text);
     return InkWell(
       borderRadius: BorderRadius.circular(999),
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
         decoration: BoxDecoration(
           color: active ? p.accent : p.panel,
           borderRadius: BorderRadius.circular(999),
           border: Border.all(color: active ? p.accent : p.border),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: active ? Colors.white : (textColor ?? p.text),
-          ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: 14, color: fg),
+              const SizedBox(width: 4),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: fg,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -4911,72 +5624,285 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     RemoteStreamState st,
     RemoteStreamController ctrl,
   ) {
+    final panActive = _screenTouchMode != 'tap';
     return Container(
       decoration: BoxDecoration(
         color: const Color(0xFF050811),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: p.border),
+        borderRadius: BorderRadius.circular(_screenImmersive ? 0 : 16),
+        border: _screenImmersive ? null : Border.all(color: p.border),
       ),
       clipBehavior: Clip.antiAlias,
       child: LayoutBuilder(
         builder: (ctx, c) {
           final box = Size(c.maxWidth, c.maxHeight);
-          return ZoomableViewport(
-            showControls: st.isVideoStreaming,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: (d) {
-                if (!st.isVideoStreaming) return;
-                final r = _fitRect(box, st.aspectRatio);
-                if (!r.contains(d.localPosition)) return;
-                ctrl.sendPointer(
-                  action: 'click',
-                  xNorm: (d.localPosition.dx - r.left) / r.width,
-                  yNorm: (d.localPosition.dy - r.top) / r.height,
-                );
-              },
-              onDoubleTapDown: (d) {
-                if (!st.isVideoStreaming) return;
-                final r = _fitRect(box, st.aspectRatio);
-                if (!r.contains(d.localPosition)) return;
-                ctrl.sendPointer(
-                  action: 'double_click',
-                  xNorm: (d.localPosition.dx - r.left) / r.width,
-                  yNorm: (d.localPosition.dy - r.top) / r.height,
-                );
-              },
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (st.isVideoStreaming &&
-                      st.isWsVideo &&
-                      st.liveFrameBytes != null)
-                    Image.memory(
-                      st.liveFrameBytes!,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                    )
-                  else if (st.isVideoStreaming && !st.isWsVideo)
-                    RTCVideoView(
-                      ctrl.renderer,
-                      objectFit:
-                          RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                      filterQuality: FilterQuality.medium,
-                    )
-                  else
-                    Center(
-                      child: Text(
-                        st.phase == StreamPhase.starting
-                            ? (st.isWsVideo
-                                ? '正在拉取实时画面 (WS 极速流)...'
-                                : '正在连接 WebRTC 视频流...')
-                            : '点击上方「刷新」开启实时远程画面',
-                        style: TextStyle(color: p.muted, fontSize: 13),
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              ZoomableViewport(
+                showControls: st.isVideoStreaming,
+                allowPan: !panActive,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (d) {
+                    if (!st.isVideoStreaming) return;
+                    final r = _fitRect(box, st.aspectRatio);
+                    if (!r.contains(d.localPosition)) return;
+                    _triggerScreenRipple(d.localPosition, p.accent);
+                    ctrl.sendPointer(
+                      action: 'click',
+                      xNorm: (d.localPosition.dx - r.left) / r.width,
+                      yNorm: (d.localPosition.dy - r.top) / r.height,
+                    );
+                  },
+                  onDoubleTapDown: (d) {
+                    if (!st.isVideoStreaming) return;
+                    final r = _fitRect(box, st.aspectRatio);
+                    if (!r.contains(d.localPosition)) return;
+                    _triggerScreenRipple(d.localPosition, p.success);
+                    ctrl.sendPointer(
+                      action: 'double_click',
+                      xNorm: (d.localPosition.dx - r.left) / r.width,
+                      yNorm: (d.localPosition.dy - r.top) / r.height,
+                    );
+                  },
+                  onLongPressStart: (d) {
+                    if (!st.isVideoStreaming) return;
+                    final r = _fitRect(box, st.aspectRatio);
+                    if (!r.contains(d.localPosition)) return;
+                    HapticFeedback.mediumImpact();
+                    _triggerScreenRipple(d.localPosition, p.warning);
+                    ctrl.sendPointer(
+                      action: 'right_click',
+                      button: 'right',
+                      xNorm: (d.localPosition.dx - r.left) / r.width,
+                      yNorm: (d.localPosition.dy - r.top) / r.height,
+                    );
+                  },
+                  onSecondaryTapUp: (d) {
+                    if (!st.isVideoStreaming) return;
+                    final r = _fitRect(box, st.aspectRatio);
+                    if (!r.contains(d.localPosition)) return;
+                    _triggerScreenRipple(d.localPosition, p.warning);
+                    ctrl.sendPointer(
+                      action: 'right_click',
+                      button: 'right',
+                      xNorm: (d.localPosition.dx - r.left) / r.width,
+                      yNorm: (d.localPosition.dy - r.top) / r.height,
+                    );
+                  },
+                  onPanStart: panActive
+                      ? (d) {
+                          if (!st.isVideoStreaming) return;
+                          _scrollAccumX = 0.0;
+                          _scrollAccumY = 0.0;
+                          if (_screenTouchMode == 'drag') {
+                            final r = _fitRect(box, st.aspectRatio);
+                            if (!r.contains(d.localPosition)) return;
+                            _triggerScreenRipple(d.localPosition, p.accent);
+                            ctrl.sendPointer(
+                              action: 'down',
+                              xNorm: (d.localPosition.dx - r.left) / r.width,
+                              yNorm: (d.localPosition.dy - r.top) / r.height,
+                            );
+                          }
+                        }
+                      : null,
+                  onPanUpdate: panActive
+                      ? (d) {
+                          if (!st.isVideoStreaming) return;
+                          final r = _fitRect(box, st.aspectRatio);
+                          if (!r.contains(d.localPosition)) return;
+                          final xn = (d.localPosition.dx - r.left) / r.width;
+                          final yn = (d.localPosition.dy - r.top) / r.height;
+                          if (_screenTouchMode == 'drag') {
+                            final now = DateTime.now();
+                            if (now.difference(_lastDragMoveAt).inMilliseconds >=
+                                32) {
+                              _lastDragMoveAt = now;
+                              ctrl.sendPointer(
+                                action: 'move',
+                                xNorm: xn,
+                                yNorm: yn,
+                              );
+                            }
+                          } else if (_screenTouchMode == 'scroll') {
+                            _scrollAccumX += d.delta.dx;
+                            _scrollAccumY += d.delta.dy;
+                            const stepPx = 18.0;
+                            double stepX = 0.0;
+                            double stepY = 0.0;
+                            if (_scrollAccumY.abs() >= stepPx) {
+                              stepY = -(_scrollAccumY / stepPx)
+                                  .truncateToDouble();
+                              _scrollAccumY %= stepPx;
+                            }
+                            if (_scrollAccumX.abs() >= stepPx) {
+                              stepX = -(_scrollAccumX / stepPx)
+                                  .truncateToDouble();
+                              _scrollAccumX %= stepPx;
+                            }
+                            if (stepX != 0.0 || stepY != 0.0) {
+                              ctrl.sendPointer(
+                                action: 'scroll',
+                                xNorm: xn,
+                                yNorm: yn,
+                                deltaX: stepX,
+                                deltaY: stepY,
+                              );
+                            }
+                          }
+                        }
+                      : null,
+                  onPanEnd: panActive
+                      ? (d) {
+                          if (!st.isVideoStreaming ||
+                              _screenTouchMode != 'drag') {
+                            return;
+                          }
+                          ctrl.sendPointer(
+                            action: 'up',
+                            xNorm: 0.5,
+                            yNorm: 0.5,
+                          );
+                        }
+                      : null,
+                  onPanCancel: panActive
+                      ? () {
+                          if (!st.isVideoStreaming ||
+                              _screenTouchMode != 'drag') {
+                            return;
+                          }
+                          ctrl.sendPointer(
+                            action: 'up',
+                            xNorm: 0.5,
+                            yNorm: 0.5,
+                          );
+                        }
+                      : null,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (st.isVideoStreaming &&
+                          st.isWsVideo &&
+                          st.liveFrameBytes != null)
+                        Image.memory(
+                          st.liveFrameBytes!,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                        )
+                      else if (st.isVideoStreaming && !st.isWsVideo)
+                        RTCVideoView(
+                          ctrl.renderer,
+                          objectFit:
+                              RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                          filterQuality: FilterQuality.medium,
+                        )
+                      else
+                        Center(
+                          child: Text(
+                            st.phase == StreamPhase.starting
+                                ? (st.isWsVideo
+                                    ? '正在拉取实时画面 (WS 极速流)...'
+                                    : '正在连接 WebRTC 视频流...')
+                                : '点击上方「刷新」开启实时远程画面\n轻触=左键 · 双击=双击 · 长按=右键',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: p.muted, fontSize: 13),
+                          ),
+                        ),
+                      if (_tapRipplePos != null)
+                        Positioned(
+                          left: _tapRipplePos!.dx - 16,
+                          top: _tapRipplePos!.dy - 16,
+                          child: IgnorePointer(
+                            child: TweenAnimationBuilder<double>(
+                              key: ValueKey(_tapRippleSeq),
+                              tween: Tween(begin: 0.3, end: 1.35),
+                              duration: const Duration(milliseconds: 340),
+                              builder: (_, val, __) {
+                                final alpha =
+                                    (1.0 - ((val - 0.3) / 1.05)).clamp(0.0, 1.0);
+                                return Transform.scale(
+                                  scale: val,
+                                  child: Container(
+                                    width: 32,
+                                    height: 32,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: _tapRippleColor
+                                          .withValues(alpha: alpha * 0.25),
+                                      border: Border.all(
+                                        color: _tapRippleColor
+                                            .withValues(alpha: alpha * 0.9),
+                                        width: 2,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_screenImmersive)
+                Positioned(
+                  right: 10,
+                  top: 10,
+                  child: Material(
+                    color: Colors.black.withValues(alpha: 0.62),
+                    borderRadius: BorderRadius.circular(999),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: Icon(
+                              _screenKeyboardOpen
+                                  ? Icons.keyboard_hide_rounded
+                                  : Icons.keyboard_rounded,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                            onPressed: () {
+                              if (_screenKeyboardOpen) {
+                                _closeRemoteKeyboard();
+                              } else {
+                                _openRemoteKeyboard();
+                              }
+                            },
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.screen_rotation_rounded,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                            onPressed: () => unawaited(
+                              _setScreenLandscape(!_screenLandscape),
+                            ),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(
+                              Icons.fullscreen_exit_rounded,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                            onPressed: () =>
+                                unawaited(_setScreenImmersive(false)),
+                          ),
+                        ],
                       ),
                     ),
-                ],
-              ),
-            ),
+                  ),
+                ),
+            ],
           );
         },
       ),

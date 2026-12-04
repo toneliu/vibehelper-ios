@@ -14,12 +14,14 @@ class ZoomableViewport extends StatefulWidget {
     this.minScale = 1.0,
     this.maxScale = 6.0,
     this.showControls = true,
+    this.allowPan = true,
   });
 
   final Widget child;
   final double minScale;
   final double maxScale;
   final bool showControls;
+  final bool allowPan;
 
   @override
   State<ZoomableViewport> createState() => _ZoomableViewportState();
@@ -97,7 +99,7 @@ class _ZoomableViewportState extends State<ZoomableViewport> {
               transformationController: _ctrl,
               minScale: widget.minScale,
               maxScale: widget.maxScale,
-              panEnabled: _scale > 1.01,
+              panEnabled: widget.allowPan && _scale > 1.01,
               scaleEnabled: true,
               boundaryMargin: EdgeInsets.zero,
               child: SizedBox(

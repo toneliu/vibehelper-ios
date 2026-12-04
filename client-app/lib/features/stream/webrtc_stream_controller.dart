@@ -184,6 +184,11 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
   StreamSubscription<ProtocolMessage>? _msgSub;
   StreamSubscription<Uint8List>? _binSub;
   StreamSubscription<SocketSnapshot>? _connSub;
+  final StreamController<PointerFeedbackMessage> _pointerFeedbackCtrl =
+      StreamController<PointerFeedbackMessage>.broadcast();
+
+  Stream<PointerFeedbackMessage> get pointerFeedbackStream =>
+      _pointerFeedbackCtrl.stream;
 
   VibeSocketClient get _client => _ref.read(socketClientProvider);
 
@@ -621,6 +626,43 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
     }
   }
 
+  void sendRemoteKey(
+    String key, {
+    List<String> modifiers = const [],
+  }) {
+    final msg = InputKeyMessage(
+      requestId: _client.nextRequestId(),
+      timestamp: DateTime.now().millisecondsSinceEpoch,
+      key: key,
+      modifiers: modifiers,
+      targetWindowId: null,
+    );
+    final dc = _inputDc;
+    if (dc != null && dc.state == RTCDataChannelState.RTCDataChannelOpen) {
+      dc.send(RTCDataChannelMessage(msg.encode()));
+    } else if (_client.snapshot.isConnected) {
+      _client.send(msg);
+    }
+  }
+
+  void sendRemoteText(
+    String text, {
+    bool autoEnter = false,
+  }) {
+    if (!_client.snapshot.isConnected) return;
+    _client.send(
+      InjectTextMessage(
+        requestId: _client.nextRequestId(),
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+        text: text,
+        targetWindowId: null,
+        autoEnter: autoEnter,
+        restoreClipboard: true,
+        source: 'remote_screen',
+      ),
+    );
+  }
+
   void _onBinaryFrame(Uint8List frame) {
     // Magic header: 'VIMG' (0x56 0x49 0x4D 0x47) + uint16 width + uint16 height + JPEG payload
     if (frame.length <= 8) return;
@@ -717,6 +759,10 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
           audioSkippedSilenceChunks: 0,
           clearAudioDevice: true,
         );
+      }
+    } else if (msg is PointerFeedbackMessage) {
+      if (!_pointerFeedbackCtrl.isClosed) {
+        _pointerFeedbackCtrl.add(msg);
       }
     }
   }
@@ -845,6 +891,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
     unawaited(_msgSub?.cancel());
     unawaited(_binSub?.cancel());
     unawaited(_connSub?.cancel());
+    unawaited(_pointerFeedbackCtrl.close());
     unawaited(_stopWsAudioMic());
     unawaited(_pcmRecorder.dispose());
     unawaited(_cleanupPeer(resetPhase: false));

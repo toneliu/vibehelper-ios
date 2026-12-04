@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vibehelper_client/features/stream/pcm_voice_gate.dart';
 import 'package:vibehelper_client/features/update/update_controller.dart';
+import 'package:vibehelper_client/protocol/messages.dart';
 
 Uint8List _makePcmChunk(int amplitude, {int samples = 160}) {
   final bd = ByteData(samples * 2);
@@ -187,6 +188,36 @@ void main() {
       expect(dec2?.reason, 'native_changed');
       expect(dec2?.installMethod, 'altstore');
       expect(dec2?.altstoreDeepLink, 'altstore://source?url=encoded');
+    });
+  });
+
+  group('Remote screen protocol messages', () {
+    test('parseHostMessage parses pointer_feedback and encodes remote_screen source', () {
+      final parsed = parseHostMessage(jsonEncode({
+        'type': 'pointer_feedback',
+        'text_input': true,
+        'reason': 'xfixes_ibeam',
+        'x_norm': 0.25,
+        'y_norm': 0.75,
+        'timestamp': 12345,
+      }));
+      expect(parsed, isA<PointerFeedbackMessage>());
+      final fb = parsed! as PointerFeedbackMessage;
+      expect(fb.textInput, true);
+      expect(fb.reason, 'xfixes_ibeam');
+      expect(fb.xNorm, 0.25);
+      expect(fb.yNorm, 0.75);
+
+      final inj = InjectTextMessage(
+        text: '测试中文输入',
+        autoEnter: true,
+        source: 'remote_screen',
+        targetWindowId: null,
+      );
+      final encoded = jsonDecode(inj.encode()) as Map<String, dynamic>;
+      expect(encoded['source'], 'remote_screen');
+      expect(encoded['auto_enter'], true);
+      expect(encoded['target_window_id'], isNull);
     });
   });
 }
