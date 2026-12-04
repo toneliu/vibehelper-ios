@@ -616,6 +616,16 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
   void _onHostMessage(ProtocolMessage msg) {
     if (!mounted || msg is! DraftUpdateMessage) return;
+    final wc = ref.read(windowContentProvider);
+    if (wc.awaitingNewSession) return;
+    final localSid = wc.selectedSessionId ?? wc.content?.activeSessionId;
+    if (msg.sessionId != null &&
+        msg.sessionId!.isNotEmpty &&
+        localSid != null &&
+        localSid.isNotEmpty &&
+        msg.sessionId!.toLowerCase() != localSid.toLowerCase()) {
+      return;
+    }
     final composing = _inputCtrl.value.composing;
     if (composing.isValid && !composing.isCollapsed) {
       return;
@@ -760,10 +770,15 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           _applyingRemoteDraft = false;
           setState(() {});
         }
+        final errMsg = ref.read(hostActionProvider).lastInjectError;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('发送失败，请检查被控端连接或目标窗口'),
-            duration: Duration(seconds: 2),
+          SnackBar(
+            content: Text(
+              (errMsg != null && errMsg.isNotEmpty)
+                  ? errMsg
+                  : '发送失败，请检查被控端连接或目标窗口',
+            ),
+            duration: const Duration(seconds: 2),
           ),
         );
       }

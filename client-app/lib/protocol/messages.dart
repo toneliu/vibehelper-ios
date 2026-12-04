@@ -398,6 +398,8 @@ class InjectTextMessage extends ProtocolMessage {
   const InjectTextMessage({
     required this.text,
     this.targetWindowId,
+    this.sessionId,
+    this.sessionTitle,
     this.autoEnter = false,
     this.pasteShortcut = PasteShortcut.auto,
     this.restoreClipboard = true,
@@ -408,6 +410,8 @@ class InjectTextMessage extends ProtocolMessage {
   });
 
   final String? targetWindowId;
+  final String? sessionId;
+  final String? sessionTitle;
   final String text;
   final bool autoEnter;
   final PasteShortcut pasteShortcut;
@@ -422,6 +426,9 @@ class InjectTextMessage extends ProtocolMessage {
   Map<String, dynamic> toJson() => {
         ...envelope(),
         'target_window_id': targetWindowId,
+        if (sessionId != null && sessionId!.isNotEmpty) 'session_id': sessionId,
+        if (sessionTitle != null && sessionTitle!.isNotEmpty)
+          'session_title': sessionTitle,
         'text': text,
         'auto_enter': autoEnter,
         'paste_shortcut': pasteShortcut.wireValue,
@@ -710,6 +717,8 @@ class InputKeyMessage extends ProtocolMessage {
     required this.key,
     this.modifiers = const [],
     this.targetWindowId,
+    this.sessionId,
+    this.sessionTitle,
     super.requestId,
     super.timestamp,
   });
@@ -717,6 +726,8 @@ class InputKeyMessage extends ProtocolMessage {
   final String key;
   final List<String> modifiers;
   final String? targetWindowId;
+  final String? sessionId;
+  final String? sessionTitle;
 
   @override
   String get type => 'input_key';
@@ -727,6 +738,9 @@ class InputKeyMessage extends ProtocolMessage {
         'key': key,
         'modifiers': modifiers,
         if (targetWindowId != null) 'target_window_id': targetWindowId,
+        if (sessionId != null && sessionId!.isNotEmpty) 'session_id': sessionId,
+        if (sessionTitle != null && sessionTitle!.isNotEmpty)
+          'session_title': sessionTitle,
       };
 }
 
@@ -1452,12 +1466,16 @@ class WindowSnapshotMessage extends ProtocolMessage {
 class SyncDraftMessage extends ProtocolMessage {
   const SyncDraftMessage({
     this.targetWindowId,
+    this.sessionId,
+    this.sessionTitle,
     this.text = '',
     super.requestId,
     super.timestamp,
   });
 
   final String? targetWindowId;
+  final String? sessionId;
+  final String? sessionTitle;
   final String text;
 
   @override
@@ -1467,6 +1485,9 @@ class SyncDraftMessage extends ProtocolMessage {
   Map<String, dynamic> toJson() => {
         ...envelope(),
         'target_window_id': targetWindowId,
+        if (sessionId != null && sessionId!.isNotEmpty) 'session_id': sessionId,
+        if (sessionTitle != null && sessionTitle!.isNotEmpty)
+          'session_title': sessionTitle,
         'text': text,
       };
 }
@@ -1474,6 +1495,7 @@ class SyncDraftMessage extends ProtocolMessage {
 class DraftUpdateMessage extends ProtocolMessage {
   const DraftUpdateMessage({
     this.targetWindowId,
+    this.sessionId,
     this.text = '',
     this.method = 'none',
     super.requestId,
@@ -1481,6 +1503,7 @@ class DraftUpdateMessage extends ProtocolMessage {
   });
 
   final String? targetWindowId;
+  final String? sessionId;
   final String text;
   final String method;
 
@@ -1490,6 +1513,7 @@ class DraftUpdateMessage extends ProtocolMessage {
   factory DraftUpdateMessage.fromJson(Map<String, dynamic> json) =>
       DraftUpdateMessage(
         targetWindowId: json['target_window_id'] as String?,
+        sessionId: json['session_id'] as String?,
         text: (json['text'] as String?) ?? '',
         method: (json['method'] as String?) ?? 'none',
         requestId: json['request_id'] as String?,
@@ -1500,6 +1524,7 @@ class DraftUpdateMessage extends ProtocolMessage {
   Map<String, dynamic> toJson() => {
         ...envelope(),
         'target_window_id': targetWindowId,
+        if (sessionId != null && sessionId!.isNotEmpty) 'session_id': sessionId,
         'text': text,
         'method': method,
       };

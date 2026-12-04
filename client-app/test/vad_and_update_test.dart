@@ -219,5 +219,47 @@ void main() {
       expect(encoded['auto_enter'], true);
       expect(encoded['target_window_id'], isNull);
     });
+
+    test('InjectTextMessage, InputKeyMessage, SyncDraftMessage & DraftUpdateMessage preserve session targeting', () {
+      final inj = InjectTextMessage(
+        text: '仅发给会话A',
+        targetWindowId: 'win-1',
+        sessionId: 'antigravity:sess-a',
+        sessionTitle: 'Session A',
+      );
+      final injJson = jsonDecode(inj.encode()) as Map<String, dynamic>;
+      expect(injJson['session_id'], 'antigravity:sess-a');
+      expect(injJson['session_title'], 'Session A');
+
+      final keyMsg = InputKeyMessage(
+        key: 'vh:interrupt',
+        targetWindowId: 'win-1',
+        sessionId: 'antigravity:sess-a',
+        sessionTitle: 'Session A',
+      );
+      final keyJson = jsonDecode(keyMsg.encode()) as Map<String, dynamic>;
+      expect(keyJson['session_id'], 'antigravity:sess-a');
+      expect(keyJson['session_title'], 'Session A');
+
+      final draftSync = SyncDraftMessage(
+        targetWindowId: 'win-1',
+        sessionId: 'antigravity:sess-a',
+        sessionTitle: 'Session A',
+        text: 'draft',
+      );
+      final draftJson = jsonDecode(draftSync.encode()) as Map<String, dynamic>;
+      expect(draftJson['session_id'], 'antigravity:sess-a');
+      expect(draftJson['session_title'], 'Session A');
+
+      final parsedDraft = parseHostMessage(jsonEncode({
+        'type': 'draft_update',
+        'target_window_id': 'win-1',
+        'session_id': 'antigravity:sess-b',
+        'text': 'from B',
+        'method': 'cdp',
+      }));
+      expect(parsedDraft, isA<DraftUpdateMessage>());
+      expect((parsedDraft! as DraftUpdateMessage).sessionId, 'antigravity:sess-b');
+    });
   });
 }

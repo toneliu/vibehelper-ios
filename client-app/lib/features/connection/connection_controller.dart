@@ -8,6 +8,7 @@ import '../../core/app_settings.dart';
 import '../../core/pinned_http_client.dart';
 import '../../core/vibe_socket_client.dart';
 import '../../protocol/messages.dart';
+import '../reader/window_content_controller.dart';
 
 class UploadFileResult {
   const UploadFileResult({
@@ -512,8 +513,35 @@ class HostActionController {
   final Future<HostHealthProbe> Function(HostProfile profile, Duration timeout)?
       probeOverride;
   Future<bool>? _autoConnectInFlight;
+  String? lastInjectError;
 
   VibeSocketClient get _client => _ref.read(socketClientProvider);
+
+  (String?, String?) _resolveActiveSession({
+    String? overrideSessionId,
+    String? overrideSessionTitle,
+  }) {
+    final wc = _ref.read(windowContentProvider);
+    final rawId = overrideSessionId ??
+        (wc.awaitingNewSession
+            ? null
+            : (wc.selectedSessionId ?? wc.content?.activeSessionId));
+    final sid = (rawId != null && rawId.trim().isNotEmpty) ? rawId.trim() : null;
+    if (sid == null) return (null, null);
+    String? title = (overrideSessionTitle != null && overrideSessionTitle.trim().isNotEmpty)
+        ? overrideSessionTitle.trim()
+        : null;
+    if (title == null) {
+      final sessions = wc.content?.sessions ?? const <AgentSessionItem>[];
+      for (final s in sessions) {
+        if (s.id == sid && s.title.trim().isNotEmpty) {
+          title = s.title.trim();
+          break;
+        }
+      }
+    }
+    return (sid, title);
+  }
 
   Future<bool> connectFromSettings({
     Duration connectTimeout = const Duration(seconds: 6),
@@ -690,12 +718,16 @@ class HostActionController {
     required String text,
     required String? targetWindowId,
     String? targetWindowTitle,
+    String? sessionId,
+    String? sessionTitle,
     String source = 'stt_final',
     bool? autoEnter,
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return null;
+    lastInjectError = null;
     if (!_client.snapshot.isConnected) {
+      lastInjectError = '尚未连接到被控端';
       _ref.read(injectionHistoryProvider.notifier).add(
             InjectionRecord(
               text: trimmed,
@@ -708,11 +740,19 @@ class HostActionController {
       return null;
     }
 
+    final (resolvedSid, resolvedTitle) = source == 'remote_screen'
+        ? (sessionId, sessionTitle)
+        : _resolveActiveSession(
+            overrideSessionId: sessionId,
+            overrideSessionTitle: sessionTitle,
+          );
     final settings = _ref.read(settingsProvider);
     final req = InjectTextMessage(
       requestId: _client.nextRequestId(),
       timestamp: DateTime.now().millisecondsSinceEpoch,
       targetWindowId: targetWindowId,
+      sessionId: resolvedSid,
+      sessionTitle: resolvedTitle,
       text: trimmed,
       autoEnter: autoEnter ?? settings.autoEnter,
       pasteShortcut: settings.pasteShortcut,
@@ -724,6 +764,7 @@ class HostActionController {
     try {
       final resp = await _client.sendAndWait(req);
       if (resp is InjectResultMessage && resp.ok) {
+        lastInjectError = null;
         _ref.read(injectionHistoryProvider.notifier).add(
               InjectionRecord(
                 text: trimmed,
@@ -737,6 +778,7 @@ class HostActionController {
         return resp;
       }
       final errText = resp is ErrorMessage ? resp.message : '文本注入失败';
+      lastInjectError = errText;
       _ref.read(injectionHistoryProvider.notifier).add(
             InjectionRecord(
               text: trimmed,
@@ -748,6 +790,7 @@ class HostActionController {
           );
       return null;
     } catch (e) {
+      lastInjectError = e.toString();
       _ref.read(injectionHistoryProvider.notifier).add(
             InjectionRecord(
               text: trimmed,
@@ -772,13 +815,24 @@ class HostActionController {
     );
   }
 
-  void syncDraft({required String text, String? targetWindowId}) {
+  void syncDraft({
+    required String text,
+    String? targetWindowId,
+    String? sessionId,
+    String? sessionTitle,
+  }) {
     if (!_client.snapshot.isConnected) return;
+    final (resolvedSid, resolvedTitle) = _resolveActiveSession(
+      overrideSessionId: sessionId,
+      overrideSessionTitle: sessionTitle,
+    );
     _client.send(
       SyncDraftMessage(
         requestId: _client.nextRequestId(),
         timestamp: DateTime.now().millisecondsSinceEpoch,
         targetWindowId: targetWindowId,
+        sessionId: resolvedSid,
+        sessionTitle: resolvedTitle,
         text: text,
       ),
     );
@@ -788,8 +842,21 @@ class HostActionController {
     required String key,
     List<String> modifiers = const [],
     String? targetWindowId,
+    String? sessionId,
+    String? sessionTitle,
   }) {
     if (!_client.snapshot.isConnected) return;
+    final keyLow = key.toLowerCase();
+    final needsSession = targetWindowId != null &&
+        keyLow != 'vh:new_session' &&
+        !keyLow.startsWith('vh:switch_session:') &&
+        !keyLow.startsWith('vh:create_project');
+    final (resolvedSid, resolvedTitle) = needsSession
+        ? _resolveActiveSession(
+            overrideSessionId: sessionId,
+            overrideSessionTitle: sessionTitle,
+          )
+        : (sessionId, sessionTitle);
     _client.send(
       InputKeyMessage(
         requestId: _client.nextRequestId(),
@@ -797,6 +864,8 @@ class HostActionController {
         key: key,
         modifiers: modifiers,
         targetWindowId: targetWindowId,
+        sessionId: resolvedSid,
+        sessionTitle: resolvedTitle,
       ),
     );
   }
@@ -806,6 +875,8 @@ class HostActionController {
     required String filePath,
     required String filename,
     String? targetWindowId,
+    String? sessionId,
+    String? sessionTitle,
     bool autoPaste = true,
     bool autoEnter = false,
   }) async {
@@ -818,6 +889,10 @@ class HostActionController {
       return const UploadFileResult(ok: false, message: '被控端地址无效');
     }
 
+    final (resolvedSid, resolvedTitle) = _resolveActiveSession(
+      overrideSessionId: sessionId,
+      overrideSessionTitle: sessionTitle,
+    );
     final scheme = wsUri.scheme == 'wss' ? 'https' : 'http';
     final query = <String, String>{
       'filename': filename,
@@ -825,6 +900,10 @@ class HostActionController {
       'auto_enter': autoEnter ? 'true' : 'false',
       if (targetWindowId != null && targetWindowId.isNotEmpty)
         'target_window_id': targetWindowId,
+      if (resolvedSid != null && resolvedSid.isNotEmpty)
+        'session_id': resolvedSid,
+      if (resolvedTitle != null && resolvedTitle.isNotEmpty)
+        'session_title': resolvedTitle,
     };
     final uploadUri = Uri(
       scheme: scheme,
