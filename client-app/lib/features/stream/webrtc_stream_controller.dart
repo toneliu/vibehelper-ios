@@ -27,8 +27,8 @@ class RemoteStreamState {
     this.phase = StreamPhase.idle,
     this.mode = 'window',
     this.transport = 'ws_mjpeg', // 'ws_mjpeg' (NAT/Firewall-proof default) | 'webrtc'
-    this.qualityPreset = 'balanced', // 'eco' | 'balanced' | 'hd'
-    this.fps = 12,
+    this.qualityPreset = 'hd', // 'eco' | 'balanced' | 'hd'
+    this.fps = 15,
     this.streamId,
     this.videoWidth = 1280,
     this.videoHeight = 720,

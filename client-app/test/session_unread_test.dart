@@ -9,6 +9,7 @@ import 'package:vibehelper_client/core/app_settings.dart';
 import 'package:vibehelper_client/core/vibe_socket_client.dart';
 import 'package:vibehelper_client/features/connection/connection_controller.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
+import 'package:vibehelper_client/features/stream/webrtc_stream_controller.dart';
 import 'package:vibehelper_client/features/update/update_controller.dart';
 import 'package:vibehelper_client/protocol/messages.dart';
 
@@ -314,5 +315,12 @@ void main() {
       'http://127.0.0.1:$bridgePort',
       'http://127.0.0.1:$bridgePort',
     ]);
+  });
+
+  test('RemoteStreamState defaults to HD quality preset (高清)', () {
+    const state = RemoteStreamState();
+    expect(state.qualityPreset, 'hd');
+    expect(state.qualityPresetLabel, '高清');
+    expect(state.fps, 15);
   });
 }
