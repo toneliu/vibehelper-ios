@@ -1861,37 +1861,80 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
                 child: Row(
                   children: [
-                    // Circular `=` drawer toggle
-                    Material(
-                      color: p.panel.withValues(alpha: p.isDark ? 1.0 : 0.92),
-                      shape: const CircleBorder(),
-                      elevation: p.isDark ? 0 : 1.5,
-                      shadowColor: Colors.black.withValues(alpha: 0.08),
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          _scaffoldKey.currentState?.openDrawer();
-                          if (connected) {
-                            unawaited(_loadProjects());
-                          }
-                        },
-                        child: Container(
-                          width: 38,
-                          height: 38,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: p.border.withValues(alpha: 0.8),
+                    // Circular `=` drawer toggle with unread badge
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Material(
+                          color:
+                              p.panel.withValues(alpha: p.isDark ? 1.0 : 0.92),
+                          shape: const CircleBorder(),
+                          elevation: p.isDark ? 0 : 1.5,
+                          shadowColor: Colors.black.withValues(alpha: 0.08),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              _scaffoldKey.currentState?.openDrawer();
+                              if (connected) {
+                                unawaited(_loadProjects());
+                              }
+                            },
+                            child: Container(
+                              width: 38,
+                              height: 38,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: p.border.withValues(alpha: 0.8),
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.drag_handle_rounded,
+                                size: 20,
+                                color: p.text,
+                              ),
                             ),
                           ),
-                          child: Icon(
-                            Icons.drag_handle_rounded,
-                            size: 20,
-                            color: p.text,
-                          ),
                         ),
-                      ),
+                        if (contentState.totalUnreadSessions > 0)
+                          Positioned(
+                            right: -2,
+                            top: -2,
+                            child: IgnorePointer(
+                              child: Container(
+                                constraints: const BoxConstraints(
+                                  minWidth: 16,
+                                  minHeight: 16,
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: p.danger,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: p.bg,
+                                    width: 1.4,
+                                  ),
+                                ),
+                                child: Text(
+                                  contentState.totalUnreadSessions > 99
+                                      ? '99+'
+                                      : '${contentState.totalUnreadSessions}',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: Colors.white,
+                                    height: 1.15,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -2252,6 +2295,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     IconData? icon,
     Color? iconColor,
     int? count,
+    bool hasUnread = false,
   }) {
     return Padding(
       padding: const EdgeInsets.only(right: 6),
@@ -2297,6 +2341,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                     fontSize: 10,
                     fontWeight: FontWeight.w600,
                     color: selected ? p.accent : p.muted,
+                  ),
+                ),
+              ],
+              if (hasUnread) ...[
+                const SizedBox(width: 4),
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: p.danger,
+                    shape: BoxShape.circle,
                   ),
                 ),
               ],
@@ -2373,8 +2428,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     AgentSessionItem s,
     bool selected,
     List<ProjectItem> mergedProjects,
-    bool connected,
-  ) {
+    bool connected, {
+    int unreadCount = 0,
+  }) {
     Future<void> openAssign() async {
       await showAssignProjectSheet(
         context,
@@ -2402,7 +2458,13 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           decoration: BoxDecoration(
             color: selected ? p.accent.withValues(alpha: 0.13) : p.panel,
             borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: selected ? p.accent : p.border),
+            border: Border.all(
+              color: selected
+                  ? p.accent
+                  : (unreadCount > 0
+                      ? p.danger.withValues(alpha: 0.45)
+                      : p.border),
+            ),
           ),
           child: Row(
             children: [
@@ -2433,8 +2495,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 13,
-                        fontWeight:
-                            selected ? FontWeight.w700 : FontWeight.w500,
+                        fontWeight: (selected || unreadCount > 0)
+                            ? FontWeight.w700
+                            : FontWeight.w500,
                         color: p.text,
                       ),
                     ),
@@ -2448,6 +2511,27 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   ],
                 ),
               ),
+              if (unreadCount > 0)
+                Container(
+                  margin: const EdgeInsets.only(right: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5.5,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.danger,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    unreadCount > 99 ? '99+' : '$unreadCount',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.white,
+                      height: 1.1,
+                    ),
+                  ),
+                ),
               if (connected)
                 IconButton(
                   tooltip: '归类到项目',
@@ -2503,6 +2587,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     required String? activeId,
     required bool connected,
     required String? effectiveFilterId,
+    Map<String, int> unreadCounts = const <String, int>{},
   }) {
     final projectById = {for (final proj in mergedProjects) proj.id: proj};
     if (effectiveFilterId == null) {
@@ -2542,13 +2627,15 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           ),
         );
         for (final s in items) {
+          final isSel = s.id == activeId;
           widgets.add(
             _buildDrawerSessionTile(
               p,
               s,
-              s.id == activeId,
+              isSel,
               mergedProjects,
               connected,
+              unreadCount: isSel ? 0 : (unreadCounts[s.id] ?? 0),
             ),
           );
         }
@@ -2679,6 +2766,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           s.id == activeId,
           mergedProjects,
           connected,
+          unreadCount: s.id == activeId ? 0 : (unreadCounts[s.id] ?? 0),
         ),
     ];
   }
@@ -2693,15 +2781,26 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     final sessions = content?.sessions ?? const <AgentSessionItem>[];
     final activeId = content?.activeSessionId;
     final blocks = content?.dialogBlocks ?? const <DialogBlockItem>[];
+    final unreadCounts = contentState.unreadCounts;
 
     final mergedProjects = mergeProjectsWithSessions(_projects, sessions);
     final sessionCounts = <String, int>{};
+    final unreadByProject = <String, int>{};
     int unassignedCount = 0;
+    int unassignedUnread = 0;
     for (final s in sessions) {
+      final isUnread = s.id != activeId && (unreadCounts[s.id] ?? 0) > 0;
       if (s.projectId.isNotEmpty) {
         sessionCounts[s.projectId] = (sessionCounts[s.projectId] ?? 0) + 1;
+        if (isUnread) {
+          unreadByProject[s.projectId] =
+              (unreadByProject[s.projectId] ?? 0) + 1;
+        }
       } else {
         unassignedCount++;
+        if (isUnread) {
+          unassignedUnread++;
+        }
       }
     }
     String? effectiveFilterId = _selectedProjectFilterId;
@@ -2909,6 +3008,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         p,
                         label: '全部',
                         count: sessions.length,
+                        hasUnread: contentState.totalUnreadSessions > 0,
                         selected: effectiveFilterId == null,
                         onTap: () {
                           HapticFeedback.selectionClick();
@@ -2922,6 +3022,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           icon: Icons.folder_rounded,
                           iconColor: const Color(0xFFF59E0B),
                           count: sessionCounts[proj.id] ?? proj.sessionCount,
+                          hasUnread: (unreadByProject[proj.id] ?? 0) > 0,
                           selected: effectiveFilterId == proj.id,
                           onTap: () {
                             HapticFeedback.selectionClick();
@@ -2935,6 +3036,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           label: '未归类',
                           icon: Icons.folder_off_outlined,
                           count: unassignedCount,
+                          hasUnread: unassignedUnread > 0,
                           selected: effectiveFilterId == '__unassigned__',
                           onTap: () {
                             HapticFeedback.selectionClick();
@@ -3043,6 +3145,50 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
               ],
               const SizedBox(height: 10),
               Divider(height: 1, color: p.border),
+              if (contentState.totalUnreadSessions > 0) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: p.danger,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '有 ${contentState.totalUnreadSessions} 个未读对话',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: p.text,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        ref
+                            .read(windowContentProvider.notifier)
+                            .markAllSessionsRead();
+                      },
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 26),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text(
+                        '全部已读',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 8),
               Expanded(
                 child: (sessions.isEmpty && mergedProjects.isEmpty)
@@ -3064,6 +3210,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           activeId: activeId,
                           connected: connected,
                           effectiveFilterId: effectiveFilterId,
+                          unreadCounts: unreadCounts,
                         ),
                       ),
               ),
@@ -6566,12 +6713,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           upd.shorebirdAvailable
                               ? '代码热更：已启用'
                                   '${upd.shorebirdPatchNumber != null ? ' · 补丁 #${upd.shorebirdPatchNumber}' : ' · 基础包'}'
-                                  '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : ''}'
+                                  '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : upd.shorebirdUnreachable ? '（无法连接 api.shorebird.dev，请开代理）' : ''}'
                               : '代码热更：未激活（需安装 Shorebird 基础包）',
                           style: TextStyle(
                             fontSize: 11.5,
-                            color: upd.hasShorebirdPatchAction ? p.success : p.muted,
-                            fontWeight: upd.hasShorebirdPatchAction
+                            color: upd.shorebirdUnreachable
+                                ? p.warning
+                                : (upd.hasShorebirdPatchAction
+                                    ? p.success
+                                    : p.muted),
+                            fontWeight: (upd.hasShorebirdPatchAction ||
+                                    upd.shorebirdUnreachable)
                                 ? FontWeight.w600
                                 : FontWeight.normal,
                           ),
@@ -6615,7 +6767,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   ),
                   const SizedBox(height: 12),
                   if (upd.shorebirdAvailable &&
-                      upd.shorebirdPatchStatus == 'outdated') ...[
+                      (upd.shorebirdPatchStatus == 'outdated' ||
+                          upd.shorebirdUnreachable)) ...[
                     FilledButton.icon(
                       onPressed: upd.patchingCodePush
                           ? null
@@ -6624,7 +6777,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       label: Text(
                         upd.patchingCodePush
                             ? '正在下载代码热更新补丁...'
-                            : '下载代码热更新补丁（免重装）',
+                            : (upd.shorebirdUnreachable
+                                ? '重试拉取代码热更新补丁'
+                                : '下载代码热更新补丁（免重装）'),
                       ),
                     ),
                     const SizedBox(height: 8),

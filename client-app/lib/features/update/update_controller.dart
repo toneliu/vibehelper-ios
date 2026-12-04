@@ -247,13 +247,15 @@ class AppUpdateState {
   final bool bannerDismissed;
   final bool shorebirdAvailable;
   final int? shorebirdPatchNumber;
-  final String shorebirdPatchStatus; // '' | 'upToDate' | 'outdated' | 'restartRequired'
+  final String shorebirdPatchStatus; // '' | 'upToDate' | 'outdated' | 'restartRequired' | 'unreachable'
   final String? statusMessage;
   final String? error;
 
   bool get hasShorebirdPatchAction =>
       shorebirdPatchStatus == 'outdated' ||
       shorebirdPatchStatus == 'restartRequired';
+
+  bool get shorebirdUnreachable => shorebirdPatchStatus == 'unreachable';
 
   AppUpdateState copyWith({
     bool? checking,
@@ -478,6 +480,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         if (!mounted) return decision;
       }
 
+      final shouldRefreshShorebird = decision.reason != 'native_changed';
       if (decision.isHotUpdate) {
         await _fetchAndApplyHotBundle(
           client: client,
@@ -488,7 +491,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         if (!mounted) return decision;
       } else {
         state = state.copyWith(
-          checking: false,
+          checking: shouldRefreshShorebird,
           decision: decision,
           bannerDismissed: false,
           statusMessage: decision.reasonText,
@@ -496,9 +499,12 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         );
       }
 
-      if (decision.reason != 'native_changed') {
+      if (shouldRefreshShorebird) {
         await _refreshShorebirdStatus(silent: silent);
         if (!mounted) return state.decision ?? decision;
+      }
+      if (mounted && state.checking) {
+        state = state.copyWith(checking: false);
       }
       return state.decision ?? decision;
     } catch (e) {
@@ -747,44 +753,83 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     }
   }
 
+  Future<bool> _probeShorebirdReachable() async {
+    final probe = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final req = await probe
+          .headUrl(Uri.parse('https://api.shorebird.dev'))
+          .timeout(const Duration(seconds: 4));
+      final resp = await req.close().timeout(const Duration(seconds: 4));
+      await resp.drain<void>();
+      return resp.statusCode > 0;
+    } catch (_) {
+      return false;
+    } finally {
+      probe.close(force: true);
+    }
+  }
+
   Future<void> _refreshShorebirdStatus({bool silent = true}) async {
     if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return;
+    const unreachableMsg =
+        '无法连接 Shorebird 热更新服务 (api.shorebird.dev)，国内网络请开启代理后重试';
     try {
       if (!_shorebird.isAvailable) {
         if (mounted) state = state.copyWith(shorebirdAvailable: false);
         return;
       }
       final currentPatch = await _shorebird.readCurrentPatch();
+      final nextPatch = await _shorebird.readNextPatch();
       final status = await _shorebird.checkForUpdate().timeout(
-            const Duration(seconds: 8),
+            const Duration(seconds: 10),
           );
       if (!mounted) return;
-      final statusName = switch (status) {
+      var effectiveStatus = status;
+      if (effectiveStatus == UpdateStatus.upToDate &&
+          nextPatch != null &&
+          nextPatch.number != currentPatch?.number) {
+        effectiveStatus = UpdateStatus.restartRequired;
+      }
+      var statusName = switch (effectiveStatus) {
         UpdateStatus.outdated => 'outdated',
         UpdateStatus.restartRequired => 'restartRequired',
         UpdateStatus.upToDate => 'upToDate',
         UpdateStatus.unavailable => '',
       };
       String? msg = state.statusMessage;
-      if (status == UpdateStatus.outdated) {
+      if (effectiveStatus == UpdateStatus.outdated) {
         msg = '检测到 Dart 代码热更新补丁，点击即可免重装下载生效';
-      } else if (status == UpdateStatus.restartRequired) {
-        msg = '代码热更新补丁已就绪，重启 App 即可生效（免重装安装包）';
+      } else if (effectiveStatus == UpdateStatus.restartRequired) {
+        final targetNum = nextPatch?.number ?? currentPatch?.number;
+        msg =
+            '代码热更新补丁${targetNum != null ? ' #$targetNum ' : ''}已就绪，完全关闭并重启 App 即生效';
+      } else if (effectiveStatus == UpdateStatus.upToDate && !silent) {
+        final reachable = await _probeShorebirdReachable();
+        if (!mounted) return;
+        if (!reachable) {
+          statusName = 'unreachable';
+          msg = unreachableMsg;
+        }
       }
       state = state.copyWith(
         shorebirdAvailable: true,
         shorebirdPatchNumber: currentPatch?.number,
         clearShorebirdPatchNumber: currentPatch == null,
         shorebirdPatchStatus: statusName,
-        bannerDismissed: (status == UpdateStatus.outdated ||
-                status == UpdateStatus.restartRequired)
+        bannerDismissed: (effectiveStatus == UpdateStatus.outdated ||
+                effectiveStatus == UpdateStatus.restartRequired)
             ? false
             : state.bannerDismissed,
         statusMessage: msg,
       );
     } catch (_) {
       if (!silent && mounted) {
-        // Keep primary Host check result clean even if Shorebird CDN is temporarily unreachable
+        state = state.copyWith(
+          shorebirdAvailable: true,
+          shorebirdPatchStatus: 'unreachable',
+          statusMessage: unreachableMsg,
+        );
       }
     }
   }

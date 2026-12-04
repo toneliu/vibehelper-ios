@@ -306,6 +306,12 @@ void openSessionPickerSheet(
                           itemBuilder: (_, idx) {
                             final s = filtered[idx];
                             final selected = s.id == currentActiveId;
+                            final unreadCount = selected
+                                ? 0
+                                : (ref
+                                        .read(windowContentProvider)
+                                        .unreadCounts[s.id] ??
+                                    0);
                             return InkWell(
                               borderRadius: BorderRadius.circular(13),
                               onTap: () {
@@ -425,6 +431,30 @@ void openSessionPickerSheet(
                                         ],
                                       ),
                                     ),
+                                    if (unreadCount > 0)
+                                      Container(
+                                        margin: const EdgeInsets.only(right: 4),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: p.danger,
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          unreadCount > 99
+                                              ? '99+'
+                                              : '$unreadCount',
+                                          style: const TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w700,
+                                            color: Colors.white,
+                                            height: 1.1,
+                                          ),
+                                        ),
+                                      ),
                                     IconButton(
                                       tooltip: '归类到项目',
                                       onPressed: () => unawaited(

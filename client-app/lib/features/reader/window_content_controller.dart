@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/app_settings.dart';
 import '../../core/vibe_socket_client.dart';
@@ -27,6 +29,7 @@ class WindowContentState {
     this.snapshotWidth = 1280,
     this.snapshotHeight = 720,
     this.snapshotElapsedMs = 0,
+    this.unreadCounts = const <String, int>{},
     this.error,
   });
 
@@ -43,7 +46,12 @@ class WindowContentState {
   final int snapshotWidth;
   final int snapshotHeight;
   final int snapshotElapsedMs;
+  final Map<String, int> unreadCounts;
   final String? error;
+
+  int get totalUnreadSessions => unreadCounts.length;
+
+  int unreadFor(String sessionId) => unreadCounts[sessionId] ?? 0;
 
   double get snapshotAspectRatio =>
       snapshotHeight > 0 ? (snapshotWidth / snapshotHeight) : (16 / 9);
@@ -67,6 +75,7 @@ class WindowContentState {
     int? snapshotWidth,
     int? snapshotHeight,
     int? snapshotElapsedMs,
+    Map<String, int>? unreadCounts,
     String? error,
     bool clearError = false,
   }) {
@@ -91,6 +100,7 @@ class WindowContentState {
       snapshotWidth: snapshotWidth ?? this.snapshotWidth,
       snapshotHeight: snapshotHeight ?? this.snapshotHeight,
       snapshotElapsedMs: snapshotElapsedMs ?? this.snapshotElapsedMs,
+      unreadCounts: unreadCounts ?? this.unreadCounts,
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -99,6 +109,7 @@ class WindowContentState {
 class WindowContentController extends StateNotifier<WindowContentState> {
   WindowContentController(this._ref) : super(const WindowContentState()) {
     _msgSub = _client.messages.listen(_onPushedHostMessage);
+    unawaited(_ensureReadMarksLoaded());
     unawaited(_hydrateInitialCache());
     _ref.listen<String>(
       settingsProvider.select((s) => s.activeHost.id),
@@ -140,8 +151,14 @@ class WindowContentController extends StateNotifier<WindowContentState> {
     );
   }
 
+  static const String _readMarksPrefKey = 'vh_session_read_marks_v1';
+
   final Ref _ref;
   final ChatCacheStore _cacheStore = ChatCacheStore();
+  final Map<String, ({int turnCount, String updatedAt})> _readMarks = {};
+  final Set<String> _baselineInitializedHosts = {};
+  bool _readMarksLoaded = false;
+  Future<void>? _readMarksLoadFuture;
   Timer? _pollTimer;
   StreamSubscription<ProtocolMessage>? _msgSub;
   DateTime? _lastLiveSyncAt;
@@ -152,9 +169,125 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   bool hasLiveSyncSince(DateTime since) =>
       _lastLiveSyncAt != null && !_lastLiveSyncAt!.isBefore(since);
 
+  String _markKey(String hostId, String sessionId) => '$hostId::$sessionId';
+
+  Future<void> _ensureReadMarksLoaded() {
+    if (_readMarksLoaded) return Future.value();
+    return _readMarksLoadFuture ??= () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final raw = prefs.getString(_readMarksPrefKey);
+        if (raw != null && raw.isNotEmpty) {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            for (final entry in decoded.entries) {
+              final k = entry.key.toString();
+              final v = entry.value;
+              if (k.isEmpty || v is! Map) continue;
+              final sep = k.indexOf('::');
+              if (sep > 0) {
+                _baselineInitializedHosts.add(k.substring(0, sep));
+              }
+              _readMarks[k] = (
+                turnCount: (v['t'] as num?)?.toInt() ?? 0,
+                updatedAt: (v['u'] as String?) ?? '',
+              );
+            }
+          }
+        }
+      } catch (_) {
+      } finally {
+        _readMarksLoaded = true;
+      }
+    }();
+  }
+
+  void _persistReadMarks() {
+    if (_disposed) return;
+    while (_readMarks.length > 400) {
+      _readMarks.remove(_readMarks.keys.first);
+    }
+    final snapshot = <String, Map<String, Object>>{
+      for (final entry in _readMarks.entries)
+        entry.key: {
+          't': entry.value.turnCount,
+          'u': entry.value.updatedAt,
+        },
+    };
+    unawaited(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_readMarksPrefKey, jsonEncode(snapshot));
+      } catch (_) {}
+    }());
+  }
+
+  Map<String, int> _reconcileUnreadCounts(
+    List<AgentSessionItem> sessions, {
+    required String? activeSessionId,
+    required bool isAwaitingNew,
+  }) {
+    final hostId = _activeHostId;
+    if (hostId.isEmpty || sessions.isEmpty) {
+      return state.unreadCounts;
+    }
+    if (!_baselineInitializedHosts.contains(hostId)) {
+      _baselineInitializedHosts.add(hostId);
+      for (final s in sessions) {
+        if (s.id.isEmpty) continue;
+        _readMarks[_markKey(hostId, s.id)] = (
+          turnCount: s.turnCount,
+          updatedAt: s.updatedAt,
+        );
+      }
+      _persistReadMarks();
+      return const <String, int>{};
+    }
+
+    final liveIds = {for (final s in sessions) s.id};
+    final nextUnread = <String, int>{
+      for (final e in state.unreadCounts.entries)
+        if (liveIds.contains(e.key) && e.value > 0) e.key: e.value,
+    };
+    bool dirty = false;
+
+    for (final s in sessions) {
+      if (s.id.isEmpty) continue;
+      final key = _markKey(hostId, s.id);
+      if (!isAwaitingNew && activeSessionId != null && s.id == activeSessionId) {
+        final prev = _readMarks[key];
+        if (prev == null ||
+            prev.turnCount != s.turnCount ||
+            prev.updatedAt != s.updatedAt) {
+          _readMarks[key] = (turnCount: s.turnCount, updatedAt: s.updatedAt);
+          dirty = true;
+        }
+        nextUnread.remove(s.id);
+        continue;
+      }
+
+      final mark = _readMarks[key];
+      if (mark == null) {
+        nextUnread[s.id] = s.turnCount > 0 ? s.turnCount : 1;
+      } else if (s.turnCount > mark.turnCount) {
+        nextUnread[s.id] = s.turnCount - mark.turnCount;
+      } else if (s.updatedAt.isNotEmpty &&
+          mark.updatedAt.isNotEmpty &&
+          s.updatedAt != mark.updatedAt) {
+        final existing = nextUnread[s.id] ?? 0;
+        nextUnread[s.id] = existing > 0 ? existing : 1;
+      }
+    }
+
+    if (dirty) {
+      _persistReadMarks();
+    }
+    return Map<String, int>.unmodifiable(nextUnread);
+  }
+
   Future<void> _hydrateInitialCache() async {
     await _ref.read(settingsProvider.notifier).ready;
-    await _cacheStore.ensureLoaded();
+    await Future.wait([_cacheStore.ensureLoaded(), _ensureReadMarksLoaded()]);
     if (_disposed || state.content != null) return;
     final cached = _cacheStore.getLastForHost(_activeHostId);
     if (cached != null) {
@@ -167,7 +300,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   }
 
   Future<void> _onActiveHostChanged(String nextHostId) async {
-    await _cacheStore.ensureLoaded();
+    await Future.wait([_cacheStore.ensureLoaded(), _ensureReadMarksLoaded()]);
     if (_disposed || _activeHostId != nextHostId) return;
     final cached = _cacheStore.getLastForHost(nextHostId);
     if (cached != null) {
@@ -178,6 +311,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         clearDismissedQuestions: true,
         content: cached,
         clearSnapshot: true,
+        unreadCounts: const <String, int>{},
         clearError: true,
       );
     } else {
@@ -188,6 +322,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         clearDismissedQuestions: true,
         clearContent: true,
         clearSnapshot: true,
+        unreadCounts: const <String, int>{},
         clearError: true,
       );
     }
@@ -345,14 +480,25 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           dialogBlocks: const [],
           fullText: '',
         );
+        final nextUnread = _reconcileUnreadCounts(
+          blankKeepingMeta.sessions,
+          activeSessionId: null,
+          isAwaitingNew: true,
+        );
         return state.copyWith(
           isLoadingContent: false,
           content: blankKeepingMeta,
+          unreadCounts: nextUnread,
           clearDismissedQuestions: shouldClearDismissed,
           clearError: true,
         );
       }
       _cacheResolved(resolved);
+      final nextUnread = _reconcileUnreadCounts(
+        resolved.sessions,
+        activeSessionId: nextId,
+        isAwaitingNew: false,
+      );
       return state.copyWith(
         isLoadingContent: false,
         awaitingNewSession: false,
@@ -360,16 +506,28 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         clearDismissedQuestions: shouldClearDismissed,
         selectedSessionId: nextId,
         content: resolved,
+        unreadCounts: nextUnread,
         clearError: true,
       );
     }
     _cacheResolved(resolved);
+    final nextUnread = _reconcileUnreadCounts(
+      resolved.sessions,
+      activeSessionId: resolved.activeSessionId,
+      isAwaitingNew: false,
+    );
     return state.copyWith(
       isLoadingContent: false,
       clearDismissedQuestions: shouldClearDismissed,
       content: resolved,
+      unreadCounts: nextUnread,
       clearError: true,
     );
+  }
+
+  @visibleForTesting
+  void applyIncomingContentForTest(WindowContentMessage msg) {
+    state = _applyIncomingContent(msg);
   }
 
   void _onPushedHostMessage(ProtocolMessage msg) {
@@ -445,11 +603,35 @@ class WindowContentController extends StateNotifier<WindowContentState> {
       );
     } else {
       final cached = _cacheStore.getCached(_activeHostId, sessionId);
+      final nextUnread = Map<String, int>.from(state.unreadCounts);
+      final hadUnread = nextUnread.remove(sessionId) != null;
+      final hostId = _activeHostId;
+      if (hostId.isNotEmpty) {
+        AgentSessionItem? matched;
+        if (state.content != null) {
+          for (final s in state.content!.sessions) {
+            if (s.id == sessionId) {
+              matched = s;
+              break;
+            }
+          }
+        }
+        if (matched != null) {
+          _readMarks[_markKey(hostId, sessionId)] = (
+            turnCount: matched.turnCount,
+            updatedAt: matched.updatedAt,
+          );
+          _persistReadMarks();
+        } else if (hadUnread) {
+          _persistReadMarks();
+        }
+      }
       state = state.copyWith(
         selectedSessionId: sessionId,
         awaitingNewSession: false,
         clearPreviousSessionId: true,
         content: cached,
+        unreadCounts: Map<String, int>.unmodifiable(nextUnread),
         clearError: true,
       );
       // Sync session switch onto Host IDE (CDP DOM click or Windows UIA sidebar / Claude CLI resume)
@@ -478,9 +660,36 @@ class WindowContentController extends StateNotifier<WindowContentState> {
     unawaited(fetchContent());
   }
 
+  void markAllSessionsRead() {
+    final hostId = _activeHostId;
+    final sessions = state.content?.sessions ?? const <AgentSessionItem>[];
+    if (hostId.isNotEmpty) {
+      for (final s in sessions) {
+        if (s.id.isEmpty) continue;
+        _readMarks[_markKey(hostId, s.id)] = (
+          turnCount: s.turnCount,
+          updatedAt: s.updatedAt,
+        );
+      }
+      _persistReadMarks();
+    }
+    if (state.unreadCounts.isNotEmpty) {
+      state = state.copyWith(unreadCounts: const <String, int>{});
+    }
+  }
+
   void removeDeletedSession(String sessionId) {
     if (sessionId.isEmpty) return;
     unawaited(_cacheStore.remove(_activeHostId, sessionId));
+    final hostId = _activeHostId;
+    if (hostId.isNotEmpty) {
+      if (_readMarks.remove(_markKey(hostId, sessionId)) != null) {
+        _persistReadMarks();
+      }
+    }
+    final nextUnread = Map<String, int>.from(state.unreadCounts)
+      ..remove(sessionId);
+    final unreadMap = Map<String, int>.unmodifiable(nextUnread);
     final cur = state.content;
     final wasActive = state.selectedSessionId == sessionId ||
         cur?.activeSessionId == sessionId;
@@ -509,6 +718,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         awaitingNewSession: false,
         clearPreviousSessionId: true,
         content: cleared,
+        unreadCounts: unreadMap,
         clearError: true,
       );
       unawaited(fetchContent(resetSession: true, forceFull: true));
@@ -542,7 +752,13 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           requestId: cur.requestId,
           timestamp: cur.timestamp,
         );
-        state = state.copyWith(content: updated, clearError: true);
+        state = state.copyWith(
+          content: updated,
+          unreadCounts: unreadMap,
+          clearError: true,
+        );
+      } else {
+        state = state.copyWith(unreadCounts: unreadMap);
       }
       unawaited(fetchContent(forceFull: true));
     }
@@ -575,7 +791,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
     bool forceFull = false,
   }) async {
     if (!_client.snapshot.isConnected) return;
-    await _cacheStore.ensureLoaded();
+    await Future.wait([_cacheStore.ensureLoaded(), _ensureReadMarksLoaded()]);
     if (_disposed) return;
 
     final base = _resolveDeltaBase(
