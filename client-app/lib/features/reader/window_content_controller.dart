@@ -157,6 +157,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   final ChatCacheStore _cacheStore = ChatCacheStore();
   final Map<String, ({int turnCount, String updatedAt})> _readMarks = {};
   final Set<String> _baselineInitializedHosts = {};
+  final Set<String> _deletedSessionIds = <String>{};
   bool _readMarksLoaded = false;
   Future<void>? _readMarksLoadFuture;
   Timer? _pollTimer;
@@ -300,6 +301,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   }
 
   Future<void> _onActiveHostChanged(String nextHostId) async {
+    _deletedSessionIds.clear();
     await Future.wait([_cacheStore.ensureLoaded(), _ensureReadMarksLoaded()]);
     if (_disposed || _activeHostId != nextHostId) return;
     final cached = _cacheStore.getLastForHost(nextHostId);
@@ -440,42 +442,85 @@ class WindowContentController extends StateNotifier<WindowContentState> {
       resolved = msg;
     }
 
+    final filteredSessions = _deletedSessionIds.isEmpty
+        ? resolved.sessions
+        : resolved.sessions
+            .where((s) => !_deletedSessionIds.contains(s.id))
+            .toList();
+    final isDeletedActive = resolved.activeSessionId != null &&
+        _deletedSessionIds.contains(resolved.activeSessionId);
+    final sanitized = (filteredSessions.length != resolved.sessions.length ||
+            isDeletedActive)
+        ? WindowContentMessage(
+            targetWindowId: resolved.targetWindowId,
+            windowTitle: resolved.windowTitle,
+            app: resolved.app,
+            methodUsed: resolved.methodUsed,
+            agentName: resolved.agentName,
+            activeSessionId:
+                isDeletedActive ? null : resolved.activeSessionId,
+            activeModel: resolved.activeModel,
+            availableModels: resolved.availableModels,
+            agentStatus: isDeletedActive ? 'idle' : resolved.agentStatus,
+            pendingApprovalText:
+                isDeletedActive ? '' : resolved.pendingApprovalText,
+            pendingQuestions:
+                isDeletedActive ? const [] : resolved.pendingQuestions,
+            queuedMessages:
+                isDeletedActive ? const [] : resolved.queuedMessages,
+            actionButtons: isDeletedActive ? const [] : resolved.actionButtons,
+            sessions: filteredSessions,
+            inputBoxes: resolved.inputBoxes,
+            dialogBlocks: isDeletedActive ? const [] : resolved.dialogBlocks,
+            fullText: isDeletedActive ? '' : resolved.fullText,
+            isDelta: false,
+            deltaFromIndex: 0,
+            totalBlockCount: isDeletedActive ? 0 : resolved.totalBlockCount,
+            syncPrefixHash: isDeletedActive ? '' : resolved.syncPrefixHash,
+            syncLastHash: isDeletedActive ? '' : resolved.syncLastHash,
+            elapsedMs: resolved.elapsedMs,
+            note: resolved.note,
+            requestId: resolved.requestId,
+            timestamp: resolved.timestamp,
+          )
+        : resolved;
+
     _lastLiveSyncAt = DateTime.now();
 
-    final incomingSig = resolved.pendingQuestions
+    final incomingSig = sanitized.pendingQuestions
         .map((q) => '${q.question}:${q.options.join(",")}')
         .join('|');
     final shouldClearDismissed =
-        resolved.pendingQuestions.isEmpty ||
+        sanitized.pendingQuestions.isEmpty ||
             (state.dismissedQuestionsSignature != null &&
                 incomingSig != state.dismissedQuestionsSignature);
     if (state.awaitingNewSession) {
       final prevId = state.previousSessionIdBeforeNew;
-      final nextId = resolved.activeSessionId;
+      final nextId = sanitized.activeSessionId;
       final switchedToFresh =
           nextId != null && nextId.isNotEmpty && nextId != prevId;
       if (!switchedToFresh) {
         final cur = state.content;
         final blankKeepingMeta = WindowContentMessage(
-          targetWindowId: resolved.targetWindowId ?? cur?.targetWindowId,
-          windowTitle: resolved.windowTitle.isNotEmpty
-              ? resolved.windowTitle
+          targetWindowId: sanitized.targetWindowId ?? cur?.targetWindowId,
+          windowTitle: sanitized.windowTitle.isNotEmpty
+              ? sanitized.windowTitle
               : (cur?.windowTitle ?? ''),
-          app: resolved.app.isNotEmpty ? resolved.app : (cur?.app ?? ''),
-          methodUsed: resolved.methodUsed,
-          agentName: resolved.agentName.isNotEmpty
-              ? resolved.agentName
+          app: sanitized.app.isNotEmpty ? sanitized.app : (cur?.app ?? ''),
+          methodUsed: sanitized.methodUsed,
+          agentName: sanitized.agentName.isNotEmpty
+              ? sanitized.agentName
               : (cur?.agentName ?? ''),
           activeSessionId: null,
-          activeModel: resolved.activeModel.isNotEmpty
-              ? resolved.activeModel
+          activeModel: sanitized.activeModel.isNotEmpty
+              ? sanitized.activeModel
               : (cur?.activeModel ?? ''),
-          availableModels: resolved.availableModels.isNotEmpty
-              ? resolved.availableModels
+          availableModels: sanitized.availableModels.isNotEmpty
+              ? sanitized.availableModels
               : (cur?.availableModels ?? const []),
           agentStatus: 'idle',
-          sessions: resolved.sessions.isNotEmpty
-              ? resolved.sessions
+          sessions: sanitized.sessions.isNotEmpty
+              ? sanitized.sessions
               : (cur?.sessions ?? const []),
           dialogBlocks: const [],
           fullText: '',
@@ -493,9 +538,9 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           clearError: true,
         );
       }
-      _cacheResolved(resolved);
+      _cacheResolved(sanitized);
       final nextUnread = _reconcileUnreadCounts(
-        resolved.sessions,
+        sanitized.sessions,
         activeSessionId: nextId,
         isAwaitingNew: false,
       );
@@ -505,21 +550,24 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         clearPreviousSessionId: true,
         clearDismissedQuestions: shouldClearDismissed,
         selectedSessionId: nextId,
-        content: resolved,
+        content: sanitized,
         unreadCounts: nextUnread,
         clearError: true,
       );
     }
-    _cacheResolved(resolved);
+    if (!isDeletedActive) {
+      _cacheResolved(sanitized);
+    }
     final nextUnread = _reconcileUnreadCounts(
-      resolved.sessions,
-      activeSessionId: resolved.activeSessionId,
+      sanitized.sessions,
+      activeSessionId: sanitized.activeSessionId,
       isAwaitingNew: false,
     );
     return state.copyWith(
       isLoadingContent: false,
+      clearSelectedSession: isDeletedActive,
       clearDismissedQuestions: shouldClearDismissed,
-      content: resolved,
+      content: sanitized,
       unreadCounts: nextUnread,
       clearError: true,
     );
@@ -680,6 +728,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
 
   void removeDeletedSession(String sessionId) {
     if (sessionId.isEmpty) return;
+    _deletedSessionIds.add(sessionId);
     unawaited(_cacheStore.remove(_activeHostId, sessionId));
     final hostId = _activeHostId;
     if (hostId.isNotEmpty) {

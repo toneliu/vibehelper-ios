@@ -1311,6 +1311,9 @@ class HostActionController {
       req.write(jsonEncode({'session_id': sessionId}));
       final resp = await req.close().timeout(const Duration(seconds: 12));
       final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode == 404) {
+        return (true, '该对话已不存在，已从列表移除');
+      }
       final decoded = jsonDecode(body);
       if (decoded is Map<String, dynamic>) {
         final ok = resp.statusCode == 200 && decoded['ok'] == true;

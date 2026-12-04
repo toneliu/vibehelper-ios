@@ -151,6 +151,30 @@ void main() {
     expect(st.totalUnreadSessions, 0);
     expect(st.content?.sessions.any((s) => s.id == 's3'), isFalse);
 
+    // 5b. Stale in-flight push still mentioning deleted s3 cannot resurrect it
+    ctrl.applyIncomingContentForTest(
+      makeContent(
+        activeId: 's3',
+        sessions: const [
+          AgentSessionItem(
+            id: 's2',
+            title: 'Background Two',
+            turnCount: 9,
+            updatedAt: '09:06',
+          ),
+          AgentSessionItem(
+            id: 's3',
+            title: 'Ghost Deleted',
+            turnCount: 2,
+            updatedAt: '09:07',
+          ),
+        ],
+      ),
+    );
+    st = container.read(windowContentProvider);
+    expect(st.content?.sessions.any((s) => s.id == 's3'), isFalse);
+    expect(st.content?.activeSessionId, isNull);
+
     // 6. Verify markAllSessionsRead clears multiple unread badges
     ctrl.applyIncomingContentForTest(
       makeContent(

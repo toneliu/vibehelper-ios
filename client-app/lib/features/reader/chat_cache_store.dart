@@ -275,6 +275,43 @@ class ChatCacheStore {
     if (_lastByHost[hostId] == sessionId) {
       _lastByHost.remove(hostId);
     }
+    final prefix = '$hostId::';
+    for (final entryKey in List<String>.from(_memory.keys)) {
+      if (!entryKey.startsWith(prefix)) continue;
+      final item = _memory[entryKey];
+      if (item == null || !item.sessions.any((s) => s.id == sessionId)) {
+        continue;
+      }
+      _memory[entryKey] = WindowContentMessage(
+        targetWindowId: item.targetWindowId,
+        windowTitle: item.windowTitle,
+        app: item.app,
+        methodUsed: item.methodUsed,
+        agentName: item.agentName,
+        activeSessionId: item.activeSessionId,
+        activeModel: item.activeModel,
+        availableModels: item.availableModels,
+        agentStatus: item.agentStatus,
+        pendingApprovalText: item.pendingApprovalText,
+        pendingQuestions: item.pendingQuestions,
+        queuedMessages: item.queuedMessages,
+        actionButtons: item.actionButtons,
+        sessions: item.sessions.where((s) => s.id != sessionId).toList(),
+        inputBoxes: item.inputBoxes,
+        dialogBlocks: item.dialogBlocks,
+        fullText: item.fullText,
+        isDelta: item.isDelta,
+        deltaFromIndex: item.deltaFromIndex,
+        totalBlockCount: item.totalBlockCount,
+        syncPrefixHash: item.syncPrefixHash,
+        syncLastHash: item.syncLastHash,
+        elapsedMs: item.elapsedMs,
+        note: item.note,
+        requestId: item.requestId,
+        timestamp: item.timestamp,
+      );
+      _dirtyKeys.add(entryKey);
+    }
     _indexDirty = true;
     await ensureLoaded();
     final prefs = _prefs;
