@@ -69,6 +69,7 @@ jobs:
         id: build_ios
         env:
           CI: "true"
+          SHOREBIRD_HOSTED_URL: "https://api.shorebird.dev"
           SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
           SHOREBIRD_APP_ID: ${{ secrets.SHOREBIRD_APP_ID }}
         run: |
@@ -96,7 +97,7 @@ jobs:
             python3 - "$SHOREBIRD_APP_ID" <<'PY'
           import pathlib, sys
           p = pathlib.Path("client-app/shorebird.yaml")
-          p.write_text(f"app_id: {sys.argv[1].strip()}\nauto_update: true\n", encoding="utf-8")
+          p.write_text(f"app_id: {sys.argv[1].strip()}\nauto_update: false\nbase_url: http://127.0.0.1:45873\n", encoding="utf-8")
           PY
           fi
 

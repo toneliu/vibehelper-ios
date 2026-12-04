@@ -6713,7 +6713,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           upd.shorebirdAvailable
                               ? '代码热更：已启用'
                                   '${upd.shorebirdPatchNumber != null ? ' · 补丁 #${upd.shorebirdPatchNumber}' : ' · 基础包'}'
-                                  '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : upd.shorebirdUnreachable ? '（无法连接 api.shorebird.dev，请开代理）' : ''}'
+                                  '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : upd.shorebirdUnreachable ? '（Host 热更中转暂不可用，请检查 Host 连接）' : ''}'
                               : '代码热更：未激活（需安装 Shorebird 基础包）',
                           style: TextStyle(
                             fontSize: 11.5,

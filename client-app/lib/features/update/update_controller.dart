@@ -308,10 +308,24 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
 
   static const MethodChannel _channel = MethodChannel('vibehelper/updater');
   static const String _hotPrefKey = 'vh_hot_bundle_v1';
+  static const int shorebirdRelayPort = 45873;
 
   final Ref _ref;
   final ShorebirdUpdater _shorebird = ShorebirdUpdater();
+  late final ShorebirdHostRelayBridge _relayBridge =
+      ShorebirdHostRelayBridge(_resolveActiveHostTarget);
   String? _lastAutoCheckedHostId;
+
+  ShorebirdHostTarget? _resolveActiveHostTarget() {
+    final activeHost = _ref.read(settingsProvider).activeHost;
+    final baseUrl = _httpBaseFromWs(activeHost.wsUrl);
+    if (baseUrl == null || baseUrl.isEmpty) return null;
+    return (
+      baseUrl: baseUrl,
+      token: activeHost.token.trim(),
+      pinnedCertSha256: activeHost.tlsCertSha256,
+    );
+  }
 
   String get _currentPlatform {
     if (kIsWeb) return 'web';
@@ -753,38 +767,30 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     }
   }
 
-  Future<bool> _probeShorebirdReachable() async {
-    final probe = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 3);
-    try {
-      final req = await probe
-          .headUrl(Uri.parse('https://api.shorebird.dev'))
-          .timeout(const Duration(seconds: 4));
-      final resp = await req.close().timeout(const Duration(seconds: 4));
-      await resp.drain<void>();
-      return resp.statusCode > 0;
-    } catch (_) {
-      return false;
-    } finally {
-      probe.close(force: true);
-    }
-  }
-
   Future<void> _refreshShorebirdStatus({bool silent = true}) async {
     if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return;
-    const unreachableMsg =
-        '无法连接 Shorebird 热更新服务 (api.shorebird.dev)，国内网络请开启代理后重试';
     try {
       if (!_shorebird.isAvailable) {
         if (mounted) state = state.copyWith(shorebirdAvailable: false);
         return;
       }
+      await _relayBridge.ensureStarted(port: shorebirdRelayPort);
       final currentPatch = await _shorebird.readCurrentPatch();
-      final nextPatch = await _shorebird.readNextPatch();
-      final status = await _shorebird.checkForUpdate().timeout(
-            const Duration(seconds: 10),
+      var nextPatch = await _shorebird.readNextPatch();
+      var status = await _shorebird.checkForUpdate().timeout(
+            const Duration(seconds: 12),
           );
       if (!mounted) return;
+      if (status == UpdateStatus.outdated && silent) {
+        try {
+          await _shorebird.update().timeout(const Duration(seconds: 45));
+          if (!mounted) return;
+          nextPatch = await _shorebird.readNextPatch();
+          status = UpdateStatus.restartRequired;
+        } catch (_) {
+          // Leave status as outdated so the user can retry manually
+        }
+      }
       var effectiveStatus = status;
       if (effectiveStatus == UpdateStatus.upToDate &&
           nextPatch != null &&
@@ -798,18 +804,19 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         UpdateStatus.unavailable => '',
       };
       String? msg = state.statusMessage;
+      final relayErr = _relayBridge.lastUpstreamError;
       if (effectiveStatus == UpdateStatus.outdated) {
-        msg = '检测到 Dart 代码热更新补丁，点击即可免重装下载生效';
+        msg = '检测到 Dart 代码热更新补丁，点击即可经 Host 免重装下载';
       } else if (effectiveStatus == UpdateStatus.restartRequired) {
         final targetNum = nextPatch?.number ?? currentPatch?.number;
         msg =
             '代码热更新补丁${targetNum != null ? ' #$targetNum ' : ''}已就绪，完全关闭并重启 App 即生效';
-      } else if (effectiveStatus == UpdateStatus.upToDate && !silent) {
-        final reachable = await _probeShorebirdReachable();
-        if (!mounted) return;
-        if (!reachable) {
-          statusName = 'unreachable';
-          msg = unreachableMsg;
+      } else if (effectiveStatus == UpdateStatus.upToDate &&
+          relayErr != null &&
+          relayErr.isNotEmpty) {
+        statusName = 'unreachable';
+        if (!silent) {
+          msg = relayErr;
         }
       }
       state = state.copyWith(
@@ -828,7 +835,8 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         state = state.copyWith(
           shorebirdAvailable: true,
           shorebirdPatchStatus: 'unreachable',
-          statusMessage: unreachableMsg,
+          statusMessage:
+              _relayBridge.lastUpstreamError ?? 'Host 热更中转暂不可用，请检查 Host 连接',
         );
       }
     }
@@ -839,14 +847,24 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     if (!_shorebird.isAvailable || state.patchingCodePush) return false;
     state = state.copyWith(
       patchingCodePush: true,
-      statusMessage: '正在下载代码热更新补丁（免重装）...',
+      statusMessage: '正在通过 Host 下载代码热更新补丁（免重装）...',
       clearError: true,
     );
     try {
+      await _relayBridge.ensureStarted(port: shorebirdRelayPort);
       await _shorebird.update().timeout(const Duration(seconds: 45));
       if (!mounted) return true;
       final cur = await _shorebird.readCurrentPatch();
+      final next = await _shorebird.readNextPatch();
       if (!mounted) return true;
+      if (next == null && cur == null && _relayBridge.lastUpstreamError != null) {
+        state = state.copyWith(
+          patchingCodePush: false,
+          shorebirdPatchStatus: 'unreachable',
+          error: _relayBridge.lastUpstreamError,
+        );
+        return false;
+      }
       state = state.copyWith(
         patchingCodePush: false,
         shorebirdPatchNumber: cur?.number,
@@ -860,7 +878,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       if (!mounted) return false;
       state = state.copyWith(
         patchingCodePush: false,
-        error: '下载代码热更新补丁失败: $e',
+        error: _relayBridge.lastUpstreamError ?? '下载代码热更新补丁失败: $e',
       );
       return false;
     }
@@ -1153,6 +1171,177 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       }
     } catch (_) {}
     return false;
+  }
+
+  @override
+  void dispose() {
+    unawaited(_relayBridge.close());
+    super.dispose();
+  }
+}
+
+typedef ShorebirdHostTarget = ({
+  String baseUrl,
+  String token,
+  String pinnedCertSha256,
+});
+
+/// Loopback HTTP bridge (`127.0.0.1:45873`) that dynamically forwards
+/// Shorebird updater calls to the user's active authenticated Host daemon.
+class ShorebirdHostRelayBridge {
+  ShorebirdHostRelayBridge(this.targetResolver);
+
+  final ShorebirdHostTarget? Function() targetResolver;
+
+  HttpServer? _server;
+  int? _boundPort;
+  Future<int?>? _startFuture;
+  String? lastUpstreamError;
+
+  int? get boundPort => _boundPort;
+
+  Future<int?> ensureStarted({
+    int port = AppUpdateController.shorebirdRelayPort,
+  }) async {
+    if (_server != null && _boundPort != null) return _boundPort;
+    return _startFuture ??= () async {
+      try {
+        final srv = await HttpServer.bind(
+          InternetAddress.loopbackIPv4,
+          port,
+          shared: true,
+        );
+        _server = srv;
+        _boundPort = srv.port;
+        unawaited(srv.forEach(_handleRequest));
+        return _boundPort;
+      } catch (e) {
+        lastUpstreamError = '启动本地热更中转服务失败: $e';
+        return null;
+      } finally {
+        _startFuture = null;
+      }
+    }();
+  }
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    final target = targetResolver();
+    final path = request.uri.path;
+    final method = request.method.toUpperCase();
+
+    if (method == 'HEAD' || path == '/' || path == '/health') {
+      final hasHost = target != null && target.baseUrl.isNotEmpty;
+      request.response.statusCode =
+          hasHost ? HttpStatus.ok : HttpStatus.serviceUnavailable;
+      request.response.write(hasHost ? 'ok' : 'no active host');
+      await request.response.close();
+      return;
+    }
+
+    if (target == null || target.baseUrl.isEmpty) {
+      lastUpstreamError = '未配置有效的 Host 地址';
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'no_active_host'}));
+      await request.response.close();
+      return;
+    }
+
+    String? upstreamPath;
+    if (method == 'POST' && path == '/api/v1/patches/check') {
+      upstreamPath = '/api/updates/shorebird/patches/check';
+    } else if (method == 'GET' && path.startsWith('/cdn/')) {
+      final rest = path.substring('/cdn/'.length);
+      if (rest.isNotEmpty) {
+        upstreamPath = '/api/updates/shorebird/cdn/$rest';
+      }
+    } else if (method == 'POST' && path == '/api/v1/patches/events') {
+      upstreamPath = '/api/updates/shorebird/patches/events';
+    }
+
+    if (upstreamPath == null) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    final reqBody = method == 'POST'
+        ? await request.fold<List<int>>(
+            <int>[],
+            (buf, chunk) => buf..addAll(chunk),
+          )
+        : const <int>[];
+
+    final hostUri = Uri.parse(
+      '${target.baseUrl.replaceFirst(RegExp(r'/+$'), '')}$upstreamPath'
+      '${request.uri.hasQuery ? '?${request.uri.query}' : ''}',
+    );
+    final client = createPinnedHttpClient(
+      pinnedCertSha256: target.pinnedCertSha256,
+      connectionTimeout: const Duration(seconds: 8),
+    );
+    try {
+      final upReq = await client
+          .openUrl(method, hostUri)
+          .timeout(const Duration(seconds: 8));
+      applyAuthHeaders(upReq, target.token);
+      if (_boundPort != null) {
+        upReq.headers.set(
+          'X-Shorebird-Relay-Base',
+          'http://127.0.0.1:$_boundPort',
+        );
+      }
+      if (method == 'POST') {
+        upReq.headers.contentType = ContentType.json;
+        upReq.add(reqBody);
+      }
+      final upResp =
+          await upReq.close().timeout(const Duration(seconds: 30));
+      final respBytes = await upResp.fold<List<int>>(
+        <int>[],
+        (buf, chunk) => buf..addAll(chunk),
+      );
+      if (upResp.statusCode == HttpStatus.ok) {
+        lastUpstreamError = null;
+      } else if (upResp.statusCode == HttpStatus.unauthorized ||
+          upResp.statusCode == HttpStatus.forbidden) {
+        lastUpstreamError = 'Host 鉴权失败 (HTTP ${upResp.statusCode})';
+      } else {
+        lastUpstreamError = 'Host 热更中转异常 (HTTP ${upResp.statusCode})';
+      }
+
+      request.response.statusCode = upResp.statusCode;
+      final ctype = upResp.headers.contentType;
+      if (ctype != null) {
+        request.response.headers.contentType = ctype;
+      }
+      request.response.add(respBytes);
+      await request.response.close();
+    } catch (e) {
+      if (upstreamPath.endsWith('/events')) {
+        request.response.statusCode = HttpStatus.ok;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{}');
+        await request.response.close();
+        return;
+      }
+      lastUpstreamError = 'Host 热更中转不可达: $e';
+      request.response.statusCode = HttpStatus.badGateway;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'relay_failed'}));
+      await request.response.close();
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> close() async {
+    final srv = _server;
+    _server = null;
+    _boundPort = null;
+    if (srv != null) {
+      await srv.close(force: true);
+    }
   }
 }
 

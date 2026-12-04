@@ -1,4 +1,6 @@
 # Shorebird configuration for VibeHelper mobile client.
 # CI injects `app_id` automatically when SHOREBIRD_APP_ID secret is set.
+# Uses in-app loopback relay (127.0.0.1:45873) -> authenticated VibeHelper Host -> Shorebird.
 # app_id: 00000000-0000-0000-0000-000000000000
-auto_update: true
+auto_update: false
+base_url: http://127.0.0.1:45873

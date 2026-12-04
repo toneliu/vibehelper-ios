@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -211,5 +213,106 @@ void main() {
     const netErrState = AppUpdateState(shorebirdPatchStatus: 'unreachable');
     expect(okState.shorebirdUnreachable, isFalse);
     expect(netErrState.shorebirdUnreachable, isTrue);
+  });
+
+  test('ShorebirdHostRelayBridge dynamically tracks active host & auth token',
+      () async {
+    final prevOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevOverrides);
+
+    final seenAuths = <String>[];
+    final seenRelayHeaders = <String>[];
+
+    Future<HttpServer> startMockHost(String expectedToken) async {
+      final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      unawaited(
+        srv.forEach((req) async {
+          final auth = req.headers.value(HttpHeaders.authorizationHeader) ?? '';
+          seenAuths.add('${srv.port}:$auth');
+          seenRelayHeaders
+              .add(req.headers.value('x-shorebird-relay-base') ?? '');
+          if (auth != 'Bearer $expectedToken') {
+            req.response.statusCode = HttpStatus.unauthorized;
+            await req.response.close();
+            return;
+          }
+          if (req.uri.path == '/api/updates/shorebird/patches/check') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'patch_available': true,
+                'patch': {'number': 2},
+              }),
+            );
+          } else if (req.uri.path.startsWith('/api/updates/shorebird/cdn/')) {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.add(<int>[1, 2, 3, 4]);
+          } else {
+            req.response.statusCode = HttpStatus.notFound;
+          }
+          await req.response.close();
+        }),
+      );
+      return srv;
+    }
+
+    final hostA = await startMockHost('token-A');
+    final hostB = await startMockHost('token-B');
+    addTearDown(() async {
+      await hostA.close(force: true);
+      await hostB.close(force: true);
+    });
+
+    ShorebirdHostTarget active = (
+      baseUrl: 'http://127.0.0.1:${hostA.port}',
+      token: 'token-A',
+      pinnedCertSha256: '',
+    );
+
+    final bridge = ShorebirdHostRelayBridge(() => active);
+    addTearDown(() => bridge.close());
+    final bridgePort = await bridge.ensureStarted(port: 0);
+    expect(bridgePort, isNotNull);
+
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    // Request 1 hits hostA with token-A
+    final req1 = await client.postUrl(
+      Uri.parse('http://127.0.0.1:$bridgePort/api/v1/patches/check'),
+    );
+    req1.headers.contentType = ContentType.json;
+    req1.write(jsonEncode({'app_id': 'app1'}));
+    final resp1 = await req1.close();
+    final body1 = await utf8.decoder.bind(resp1).join();
+    expect(resp1.statusCode, 200);
+    expect(jsonDecode(body1)['patch']['number'], 2);
+
+    // Switch active host config dynamically -> Request 2 hits hostB with token-B
+    active = (
+      baseUrl: 'http://127.0.0.1:${hostB.port}',
+      token: 'token-B',
+      pinnedCertSha256: '',
+    );
+    final req2 = await client.getUrl(
+      Uri.parse(
+        'http://127.0.0.1:$bridgePort/cdn/cdn.shorebird.cloud/api/v1/patches/x',
+      ),
+    );
+    final resp2 = await req2.close();
+    final bytes2 = await resp2.fold<List<int>>(<int>[], (b, c) => b..addAll(c));
+    expect(resp2.statusCode, 200);
+    expect(bytes2, [1, 2, 3, 4]);
+
+    expect(seenAuths, [
+      '${hostA.port}:Bearer token-A',
+      '${hostB.port}:Bearer token-B',
+    ]);
+    expect(seenRelayHeaders, [
+      'http://127.0.0.1:$bridgePort',
+      'http://127.0.0.1:$bridgePort',
+    ]);
   });
 }
