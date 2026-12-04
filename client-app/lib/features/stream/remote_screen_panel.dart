@@ -85,7 +85,7 @@ class RemoteScreenPanel extends ConsumerWidget {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    if (streamState.isWsVideo)
+                    if (streamState.mode != 'audio_only')
                       ActionChip(
                         label: Text(
                           '画质: ${streamState.qualityPresetLabel}',

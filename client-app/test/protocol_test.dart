@@ -303,5 +303,37 @@ void main() {
       expect(legacy.appKind, 'cdp');
       expect(legacy.isCli, false);
     });
+
+    test('WebRTCSignalMessage parses optional ice_servers cleanly', () {
+      final withoutIce = WebRTCSignalMessage.fromJson(const {
+        'type': 'webrtc_offer',
+        'stream_id': 's1',
+        'sdp': 'v=0',
+        'sdp_type': 'offer',
+      });
+      expect(withoutIce.iceServers, isEmpty);
+      expect(withoutIce.toJson().containsKey('ice_servers'), isFalse);
+
+      final withIce = WebRTCSignalMessage.fromJson(const {
+        'type': 'webrtc_offer',
+        'stream_id': 's2',
+        'sdp': 'v=0',
+        'sdp_type': 'offer',
+        'ice_servers': [
+          {
+            'urls': ['stun:stun.example.org:3478'],
+          },
+          {
+            'urls': ['turn:turn.example.org:3478'],
+            'username': 'u',
+            'credential': 'p',
+          },
+        ],
+      });
+      expect(withIce.iceServers.length, 2);
+      expect(withIce.iceServers.first['urls'], ['stun:stun.example.org:3478']);
+      expect(withIce.iceServers.last['username'], 'u');
+      expect(withIce.toJson()['ice_servers'], hasLength(2));
+    });
   });
 }

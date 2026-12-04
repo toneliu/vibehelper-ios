@@ -5037,7 +5037,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                       const SizedBox(width: 8),
                       if (_screenSubMode == 1) ...[
-                        if (streamState.isWsVideo) ...[
+                        if (streamState.mode != 'audio_only') ...[
                           _screenPill(
                             p: p,
                             label: '画质:${streamState.qualityPresetLabel}',

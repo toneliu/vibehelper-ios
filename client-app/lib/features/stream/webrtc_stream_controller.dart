@@ -190,6 +190,25 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
   bool _audioStopping = false;
   bool _audioBridgeSending = false;
   bool _pendingAudioStop = false;
+  int _streamGeneration = 0;
+  bool _webrtcFirstFrameRendered = false;
+  Timer? _webrtcConnectTimer;
+  Timer? _webrtcFirstFrameTimer;
+  Timer? _iceDisconnectTimer;
+  Timer? _fallbackNoticeTimer;
+  DateTime? _preserveErrorUntil;
+
+  bool get _shouldPreserveFallbackNotice =>
+      _preserveErrorUntil != null && DateTime.now().isBefore(_preserveErrorUntil!);
+
+  void _cancelWebRtcTimers() {
+    _webrtcConnectTimer?.cancel();
+    _webrtcConnectTimer = null;
+    _webrtcFirstFrameTimer?.cancel();
+    _webrtcFirstFrameTimer = null;
+    _iceDisconnectTimer?.cancel();
+    _iceDisconnectTimer = null;
+  }
 
   void updateVoiceGateThresholds({
     int? speechPeakThreshold,
@@ -226,9 +245,25 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
       final w = renderer.videoWidth;
       final h = renderer.videoHeight;
       if (w > 0 && h > 0) {
+        _webrtcFirstFrameRendered = true;
+        _webrtcFirstFrameTimer?.cancel();
+        _webrtcFirstFrameTimer = null;
+        if (mounted) {
+          state = state.copyWith(
+            videoWidth: w,
+            videoHeight: h,
+            rendererVersion: state.rendererVersion + 1,
+          );
+        }
+      }
+    };
+    renderer.onFirstFrameRendered = () {
+      _webrtcFirstFrameRendered = true;
+      _webrtcFirstFrameTimer?.cancel();
+      _webrtcFirstFrameTimer = null;
+      if (mounted) {
         state = state.copyWith(
-          videoWidth: w,
-          videoHeight: h,
+          hasVideoTrack: true,
           rendererVersion: state.rendererVersion + 1,
         );
       }
@@ -356,38 +391,52 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
   Future<void> startStream({
     String? overrideMode,
     String? overrideTransport,
+    String? fallbackNotice,
   }) async {
     if (!_client.snapshot.isConnected) {
       state = state.copyWith(phase: StreamPhase.error, error: '请先连接被控端');
       return;
     }
+    final int gen = ++_streamGeneration;
     final mode = overrideMode ?? state.mode;
     final transport = overrideTransport ?? state.transport;
     final targetWindowId = _ref.read(windowControllerProvider).selectedWindowId;
     final effectiveMode =
         (mode == 'window' && targetWindowId == null) ? 'screen' : mode;
 
-    final (presetFps, presetQuality, presetMaxWidth) =
+    final (wsFps, rtcFps, presetQuality, presetMaxWidth, presetBitrateKbps) =
         switch (state.qualityPreset) {
-      'eco' => (8, 48, 640),
-      'hd' => (15, 82, 1440),
-      _ => (12, 65, 960),
+      'eco' => (8, 12, 48, 640, 1000),
+      'hd' => (15, 24, 82, 1280, 4000),
+      _ => (12, 20, 65, 960, 2200),
     };
+    final effectiveFps = transport == 'ws_mjpeg' ? wsFps : rtcFps;
 
     await _cleanupPeer(resetPhase: false);
+    if (!mounted || gen != _streamGeneration) return;
     if (transport == 'webrtc') {
       await _initRenderer();
+      if (!mounted || gen != _streamGeneration) return;
+    }
+
+    _webrtcFirstFrameRendered = false;
+    if (fallbackNotice == null) {
+      _fallbackNoticeTimer?.cancel();
+      _fallbackNoticeTimer = null;
+      _preserveErrorUntil = null;
     }
 
     state = state.copyWith(
       phase: StreamPhase.starting,
       mode: effectiveMode,
       transport: transport,
-      fps: presetFps,
+      fps: effectiveFps,
+      clearStreamId: true,
       hasVideoTrack: false,
       clearLiveFrame: true,
       liveFrameCount: 0,
-      clearError: true,
+      error: fallbackNotice,
+      clearError: fallbackNotice == null,
     );
 
     _client.send(
@@ -398,16 +447,51 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
         transport: transport,
         targetWindowId: effectiveMode == 'window' ? targetWindowId : null,
         monitorIndex: state.monitorIndex,
-        fps: transport == 'ws_mjpeg' ? presetFps : 20,
+        fps: effectiveFps,
+        maxBitrateKbps: presetBitrateKbps,
         codec: 'vp8',
         quality: presetQuality,
         maxWidth: presetMaxWidth,
         includeSystemAudio: state.systemAudioEnabled && transport == 'webrtc',
       ),
     );
+
+    if (transport == 'webrtc' && effectiveMode != 'audio_only') {
+      _webrtcConnectTimer = Timer(
+        const Duration(milliseconds: 4500),
+        () {
+          if (!mounted || gen != _streamGeneration) return;
+          _triggerWsFallback('WebRTC UDP 通道不可达，已自动切换至 WS极速流');
+        },
+      );
+    }
+  }
+
+  void _triggerWsFallback(String notice) {
+    if (!mounted ||
+        state.transport != 'webrtc' ||
+        state.mode == 'audio_only' ||
+        !_client.snapshot.isConnected) {
+      return;
+    }
+    _cancelWebRtcTimers();
+    _fallbackNoticeTimer?.cancel();
+    _preserveErrorUntil = DateTime.now().add(const Duration(seconds: 4));
+    _fallbackNoticeTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && state.error == notice) {
+        state = state.copyWith(clearError: true);
+      }
+    });
+    unawaited(
+      startStream(
+        overrideTransport: 'ws_mjpeg',
+        fallbackNotice: notice,
+      ),
+    );
   }
 
   Future<void> stopStream() async {
+    _streamGeneration++;
     if (_client.snapshot.isConnected) {
       _client.send(
         StopStreamMessage(
@@ -786,6 +870,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
   }
 
   void _onBinaryFrame(Uint8List frame) {
+    if (state.transport != 'ws_mjpeg') return;
     // Magic header: 'VIMG' (0x56 0x49 0x4D 0x47) + uint16 width + uint16 height + JPEG payload
     if (frame.length <= 8) return;
     if (frame[0] != 0x56 ||
@@ -806,14 +891,26 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
       videoHeight: h > 0 ? h : state.videoHeight,
       liveFrameBytes: jpeg,
       liveFrameCount: state.liveFrameCount + 1,
-      clearError: true,
+      clearError: !_shouldPreserveFallbackNotice,
     );
   }
 
   void _onHostMessage(ProtocolMessage msg) {
     if (msg is WebRTCSignalMessage && msg.type == 'webrtc_offer') {
+      if (state.transport != 'webrtc') return;
+      if (msg.streamId != null &&
+          state.streamId != null &&
+          msg.streamId != state.streamId) {
+        return;
+      }
       unawaited(_handleOffer(msg));
     } else if (msg is StreamStateMessage) {
+      if (msg.streamId != null &&
+          state.streamId != null &&
+          msg.streamId != state.streamId &&
+          msg.status != 'starting') {
+        return;
+      }
       switch (msg.status) {
         case 'starting':
           state = state.copyWith(
@@ -829,6 +926,10 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
                 : state.videoHeight,
           );
         case 'streaming':
+          if (msg.transport == 'webrtc') {
+            _webrtcConnectTimer?.cancel();
+            _webrtcConnectTimer = null;
+          }
           state = state.copyWith(
             phase: StreamPhase.streaming,
             streamId: msg.streamId,
@@ -840,7 +941,7 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
             videoHeight: (msg.height != null && msg.height! > 0)
                 ? msg.height
                 : state.videoHeight,
-            clearError: true,
+            clearError: !_shouldPreserveFallbackNotice,
           );
         case 'error':
           unawaited(_cleanupPeer(resetPhase: false));
@@ -894,17 +995,43 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
 
   Future<void> _handleOffer(WebRTCSignalMessage offerMsg) async {
     if (offerMsg.sdp == null) return;
+    final int gen = _streamGeneration;
     await _cleanupPeer(resetPhase: false);
+    if (!mounted || gen != _streamGeneration) return;
     await _initRenderer();
+    if (!mounted || gen != _streamGeneration) return;
 
-    // Direct LAN candidates by default (instant ICE gathering without blocked public STUN)
     final pc = await createPeerConnection({
-      'iceServers': const <Map<String, dynamic>>[],
+      'iceServers': offerMsg.iceServers,
       'sdpSemantics': 'unified-plan',
     });
+    if (!mounted || gen != _streamGeneration) {
+      try {
+        await pc.close();
+      } catch (_) {}
+      return;
+    }
     _pc = pc;
 
+    final pendingLocalIce = <RTCIceCandidate>[];
+    bool answerSent = false;
+
+    void sendIceCandidate(RTCIceCandidate cand) {
+      if (cand.candidate == null || cand.candidate!.isEmpty) return;
+      _client.send(
+        WebRTCSignalMessage(
+          signalType: 'webrtc_ice',
+          streamId: offerMsg.streamId,
+          candidate: cand.candidate,
+          sdpMid: cand.sdpMid,
+          sdpMLineIndex: cand.sdpMLineIndex,
+          timestamp: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
+
     pc.onTrack = (RTCTrackEvent event) {
+      if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
       if (event.track.kind == 'video') {
         unawaited(_attachVideoTrack(event));
       } else if (event.track.kind == 'audio') {
@@ -919,50 +1046,86 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
     };
 
     pc.onIceConnectionState = (RTCIceConnectionState iceState) {
-      if (iceState == RTCIceConnectionState.RTCIceConnectionStateFailed ||
-          iceState == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
-        if (state.transport == 'webrtc' && mounted) {
-          state = state.copyWith(
-            error: 'WebRTC UDP通道受限（NAT/防火墙），请切换至「WS极速流」',
-          );
-        }
-      } else if (iceState ==
-              RTCIceConnectionState.RTCIceConnectionStateConnected ||
+      if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
+      if (iceState == RTCIceConnectionState.RTCIceConnectionStateConnected ||
           iceState == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
-        if (state.transport == 'webrtc' && mounted) {
+        _webrtcConnectTimer?.cancel();
+        _webrtcConnectTimer = null;
+        _iceDisconnectTimer?.cancel();
+        _iceDisconnectTimer = null;
+        if (state.transport == 'webrtc') {
           state = state.copyWith(
             phase: StreamPhase.streaming,
             clearError: true,
+          );
+          if (!_webrtcFirstFrameRendered && state.mode != 'audio_only') {
+            _webrtcFirstFrameTimer?.cancel();
+            _webrtcFirstFrameTimer = Timer(
+              const Duration(milliseconds: 3500),
+              () {
+                if (!mounted || gen != _streamGeneration) return;
+                if (!_webrtcFirstFrameRendered && renderer.videoWidth == 0) {
+                  _triggerWsFallback('WebRTC 画面解码超时，已自动切换至 WS极速流');
+                }
+              },
+            );
+          }
+        }
+      } else if (iceState ==
+          RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        _iceDisconnectTimer ??= Timer(
+          const Duration(milliseconds: 3500),
+          () {
+            if (!mounted ||
+                gen != _streamGeneration ||
+                state.mode == 'audio_only') {
+              return;
+            }
+            _triggerWsFallback('WebRTC 连接中断，已自动切换至 WS极速流');
+          },
+        );
+      } else if (iceState == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        _webrtcConnectTimer?.cancel();
+        _webrtcConnectTimer = null;
+        _iceDisconnectTimer?.cancel();
+        _iceDisconnectTimer = null;
+        if (state.transport == 'webrtc' && state.mode != 'audio_only') {
+          _triggerWsFallback('WebRTC UDP 通道受限，已自动切换至 WS极速流');
+        } else if (state.transport == 'webrtc') {
+          state = state.copyWith(
+            phase: StreamPhase.error,
+            error: 'WebRTC UDP 通道受限',
           );
         }
       }
     };
 
     pc.onDataChannel = (RTCDataChannel channel) {
+      if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
       _inputDc = channel;
     };
 
     pc.onIceCandidate = (RTCIceCandidate cand) {
-      if (cand.candidate != null && cand.candidate!.isNotEmpty) {
-        _client.send(
-          WebRTCSignalMessage(
-            signalType: 'webrtc_ice',
-            streamId: offerMsg.streamId,
-            candidate: cand.candidate,
-            sdpMid: cand.sdpMid,
-            sdpMLineIndex: cand.sdpMLineIndex,
-            timestamp: DateTime.now().millisecondsSinceEpoch,
-          ),
-        );
+      if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
+      if (cand.candidate == null || cand.candidate!.isEmpty) return;
+      if (!answerSent) {
+        if (pendingLocalIce.length < 64) {
+          pendingLocalIce.add(cand);
+        }
+        return;
       }
+      sendIceCandidate(cand);
     };
 
     await pc.setRemoteDescription(
       RTCSessionDescription(offerMsg.sdp!, 'offer'),
     );
+    if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
 
     final answer = await pc.createAnswer();
+    if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
     await pc.setLocalDescription(answer);
+    if (!mounted || gen != _streamGeneration || !identical(_pc, pc)) return;
 
     _client.send(
       WebRTCSignalMessage(
@@ -973,20 +1136,19 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
         timestamp: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    answerSent = true;
+    for (final cand in pendingLocalIce) {
+      sendIceCandidate(cand);
+    }
+    pendingLocalIce.clear();
   }
 
   Future<void> _attachVideoTrack(RTCTrackEvent event) async {
     await _initRenderer();
-    MediaStream stream;
-    if (event.streams.isNotEmpty) {
-      stream = event.streams.first;
-    } else {
-      stream = await createLocalMediaStream(
-        'remote-video-${state.rendererVersion + 1}',
-      );
-      await stream.addTrack(event.track);
-    }
-    renderer.srcObject = stream;
+    final MediaStream? stream =
+        event.streams.isNotEmpty ? event.streams.first : null;
+    await renderer.setSrcObject(stream: stream, trackId: event.track.id);
+    if (!mounted) return;
     state = state.copyWith(
       hasVideoTrack: true,
       rendererVersion: state.rendererVersion + 1,
@@ -994,6 +1156,9 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
   }
 
   Future<void> _cleanupPeer({required bool resetPhase}) async {
+    _cancelWebRtcTimers();
+    _webrtcFirstFrameRendered = false;
+
     try {
       await _inputDc?.close();
     } catch (_) {}
@@ -1023,6 +1188,9 @@ class RemoteStreamController extends StateNotifier<RemoteStreamState> {
 
   @override
   void dispose() {
+    _cancelWebRtcTimers();
+    _fallbackNoticeTimer?.cancel();
+    _fallbackNoticeTimer = null;
     unawaited(_msgSub?.cancel());
     unawaited(_binSub?.cancel());
     unawaited(_connSub?.cancel());

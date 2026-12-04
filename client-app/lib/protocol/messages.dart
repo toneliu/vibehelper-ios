@@ -642,6 +642,7 @@ class WebRTCSignalMessage extends ProtocolMessage {
     this.candidate,
     this.sdpMid,
     this.sdpMLineIndex,
+    this.iceServers = const <Map<String, dynamic>>[],
     super.requestId,
     super.timestamp,
   });
@@ -653,6 +654,7 @@ class WebRTCSignalMessage extends ProtocolMessage {
   final String? candidate;
   final String? sdpMid;
   final int? sdpMLineIndex;
+  final List<Map<String, dynamic>> iceServers;
 
   @override
   String get type => signalType;
@@ -666,6 +668,11 @@ class WebRTCSignalMessage extends ProtocolMessage {
         candidate: json['candidate'] as String?,
         sdpMid: json['sdp_mid'] as String?,
         sdpMLineIndex: (json['sdp_m_line_index'] as num?)?.toInt(),
+        iceServers: (json['ice_servers'] as List<dynamic>?)
+                ?.whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList() ??
+            const <Map<String, dynamic>>[],
         requestId: json['request_id'] as String?,
         timestamp: (json['timestamp'] as num?)?.toInt(),
       );
@@ -679,6 +686,7 @@ class WebRTCSignalMessage extends ProtocolMessage {
         if (candidate != null) 'candidate': candidate,
         if (sdpMid != null) 'sdp_mid': sdpMid,
         if (sdpMLineIndex != null) 'sdp_m_line_index': sdpMLineIndex,
+        if (iceServers.isNotEmpty) 'ice_servers': iceServers,
       };
 }
 
