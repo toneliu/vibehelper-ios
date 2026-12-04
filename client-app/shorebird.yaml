@@ -1,0 +1,4 @@
+# Shorebird configuration for VibeHelper mobile client.
+# CI injects `app_id` automatically when SHOREBIRD_APP_ID secret is set.
+# app_id: 00000000-0000-0000-0000-000000000000
+auto_update: true

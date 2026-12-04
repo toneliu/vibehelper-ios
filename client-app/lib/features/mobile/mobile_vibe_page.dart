@@ -2138,8 +2138,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                   ),
                 ),
 
-              if (updateState.decision != null &&
-                  updateState.decision!.isReinstall &&
+              if ((updateState.decision != null &&
+                          updateState.decision!.isReinstall ||
+                      updateState.hasShorebirdPatchAction) &&
                   !updateState.bannerDismissed)
                 Container(
                   margin: const EdgeInsets.fromLTRB(16, 2, 16, 4),
@@ -2156,7 +2157,11 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       const SizedBox(width: 7),
                       Expanded(
                         child: Text(
-                          '发现新版 v${updateState.decision!.latestVersion}+${updateState.decision!.latestBuild}（需要重新安装）',
+                          updateState.shorebirdPatchStatus == 'restartRequired'
+                              ? '代码热更新补丁已就绪（重启 App 即生效）'
+                              : (updateState.shorebirdPatchStatus == 'outdated'
+                                  ? '发现 Dart 代码热更新补丁（免重装升级）'
+                                  : '发现新版 v${updateState.decision!.latestVersion}+${updateState.decision!.latestBuild}（需要重新安装）'),
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w600,
@@ -6528,8 +6533,23 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '当前版本：v${upd.clientVersion}+${upd.clientBuild} · 原生代 #${AppBuildInfo.nativeVersion} · 热补丁 #${upd.hotConfig.hotVersion}',
+                          '当前版本：v${upd.clientVersion}+${upd.clientBuild} · 原生代 #${AppBuildInfo.nativeVersion} · 配置热补 #${upd.hotConfig.hotVersion}',
                           style: TextStyle(fontSize: 12, color: p.muted),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          upd.shorebirdAvailable
+                              ? '代码热更：已启用'
+                                  '${upd.shorebirdPatchNumber != null ? ' · 补丁 #${upd.shorebirdPatchNumber}' : ' · 基础包'}'
+                                  '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : ''}'
+                              : '代码热更：未激活（需安装 Shorebird 基础包）',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: upd.hasShorebirdPatchAction ? p.success : p.muted,
+                            fontWeight: upd.hasShorebirdPatchAction
+                                ? FontWeight.w600
+                                : FontWeight.normal,
+                          ),
                         ),
                         const SizedBox(height: 4),
                         Text(
@@ -6569,6 +6589,57 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                     ),
                   ),
                   const SizedBox(height: 12),
+                  if (upd.shorebirdAvailable &&
+                      upd.shorebirdPatchStatus == 'outdated') ...[
+                    FilledButton.icon(
+                      onPressed: upd.patchingCodePush
+                          ? null
+                          : () => unawaited(ctrl.downloadShorebirdPatch()),
+                      icon: const Icon(Icons.bolt_rounded, size: 18),
+                      label: Text(
+                        upd.patchingCodePush
+                            ? '正在下载代码热更新补丁...'
+                            : '下载代码热更新补丁（免重装）',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ] else if (upd.shorebirdAvailable &&
+                      upd.shorebirdPatchStatus == 'restartRequired') ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.success.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: p.success.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.check_circle_rounded,
+                            size: 18,
+                            color: p.success,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '代码热更新补丁已安装，完全关闭并重启 App 即可生效',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: p.text,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                   if (dec != null && dec.isReinstall) ...[
                     if (!OverlayNotifier.isIOS)
                       FilledButton.icon(

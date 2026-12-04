@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shorebird_code_push/shorebird_code_push.dart';
 
 import '../../core/app_build_info.dart';
 import '../../core/app_settings.dart';
@@ -221,30 +222,43 @@ class AppUpdateState {
   const AppUpdateState({
     this.checking = false,
     this.downloading = false,
+    this.patchingCodePush = false,
     this.downloadProgress,
     this.clientVersion = AppBuildInfo.appVersion,
     this.clientBuild = AppBuildInfo.buildNumber,
     this.hotConfig = const HotUpdateConfig(),
     this.decision,
     this.bannerDismissed = false,
+    this.shorebirdAvailable = false,
+    this.shorebirdPatchNumber,
+    this.shorebirdPatchStatus = '',
     this.statusMessage,
     this.error,
   });
 
   final bool checking;
   final bool downloading;
+  final bool patchingCodePush;
   final double? downloadProgress;
   final String clientVersion;
   final int clientBuild;
   final HotUpdateConfig hotConfig;
   final UpdateDecisionInfo? decision;
   final bool bannerDismissed;
+  final bool shorebirdAvailable;
+  final int? shorebirdPatchNumber;
+  final String shorebirdPatchStatus; // '' | 'upToDate' | 'outdated' | 'restartRequired'
   final String? statusMessage;
   final String? error;
+
+  bool get hasShorebirdPatchAction =>
+      shorebirdPatchStatus == 'outdated' ||
+      shorebirdPatchStatus == 'restartRequired';
 
   AppUpdateState copyWith({
     bool? checking,
     bool? downloading,
+    bool? patchingCodePush,
     double? downloadProgress,
     bool clearProgress = false,
     String? clientVersion,
@@ -253,6 +267,10 @@ class AppUpdateState {
     UpdateDecisionInfo? decision,
     bool clearDecision = false,
     bool? bannerDismissed,
+    bool? shorebirdAvailable,
+    int? shorebirdPatchNumber,
+    bool clearShorebirdPatchNumber = false,
+    String? shorebirdPatchStatus,
     String? statusMessage,
     bool clearStatus = false,
     String? error,
@@ -261,6 +279,7 @@ class AppUpdateState {
     return AppUpdateState(
       checking: checking ?? this.checking,
       downloading: downloading ?? this.downloading,
+      patchingCodePush: patchingCodePush ?? this.patchingCodePush,
       downloadProgress:
           clearProgress ? null : (downloadProgress ?? this.downloadProgress),
       clientVersion: clientVersion ?? this.clientVersion,
@@ -268,6 +287,11 @@ class AppUpdateState {
       hotConfig: hotConfig ?? this.hotConfig,
       decision: clearDecision ? null : (decision ?? this.decision),
       bannerDismissed: bannerDismissed ?? this.bannerDismissed,
+      shorebirdAvailable: shorebirdAvailable ?? this.shorebirdAvailable,
+      shorebirdPatchNumber: clearShorebirdPatchNumber
+          ? null
+          : (shorebirdPatchNumber ?? this.shorebirdPatchNumber),
+      shorebirdPatchStatus: shorebirdPatchStatus ?? this.shorebirdPatchStatus,
       statusMessage:
           clearStatus ? null : (statusMessage ?? this.statusMessage),
       error: clearError ? null : (error ?? this.error),
@@ -284,6 +308,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   static const String _hotPrefKey = 'vh_hot_bundle_v1';
 
   final Ref _ref;
+  final ShorebirdUpdater _shorebird = ShorebirdUpdater();
   String? _lastAutoCheckedHostId;
 
   String get _currentPlatform {
@@ -298,6 +323,28 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   Future<void> _init() async {
     await _loadCachedHotConfig();
     await _loadNativeBuildInfo();
+    await _initShorebirdInfo();
+  }
+
+  Future<void> _initShorebirdInfo() async {
+    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return;
+    try {
+      final avail = _shorebird.isAvailable;
+      if (!mounted) return;
+      if (!avail) {
+        state = state.copyWith(shorebirdAvailable: false);
+        return;
+      }
+      final patch = await _shorebird.readCurrentPatch();
+      if (!mounted) return;
+      state = state.copyWith(
+        shorebirdAvailable: true,
+        shorebirdPatchNumber: patch?.number,
+        clearShorebirdPatchNumber: patch == null,
+      );
+    } catch (_) {
+      // Safe no-op in non-Shorebird builds / headless tests
+    }
   }
 
   Future<void> _loadCachedHotConfig() async {
@@ -397,6 +444,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
           'build': '${state.clientBuild}',
           'native_version': '${AppBuildInfo.nativeVersion}',
           'native_fp': AppBuildInfo.nativeFingerprint,
+          'dart_fp': AppBuildInfo.dartFingerprint,
           'build_id': AppBuildInfo.buildId,
           'hot_version': '${state.hotConfig.hotVersion}',
           if (token.isNotEmpty) 'token': token,
@@ -446,6 +494,11 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
           statusMessage: decision.reasonText,
           clearError: true,
         );
+      }
+
+      if (decision.reason != 'native_changed') {
+        await _refreshShorebirdStatus(silent: silent);
+        if (!mounted) return state.decision ?? decision;
       }
       return state.decision ?? decision;
     } catch (e) {
@@ -500,6 +553,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       int remoteBuild = 0;
       int remoteNativeVer = 0;
       String remoteNativeFp = '';
+      String remoteDartFp = '';
       String remoteBuildId = '';
       String remoteSha256 = '';
       int remoteSize = 0;
@@ -537,6 +591,10 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
                     0;
             remoteNativeFp = ((iosPkg['native_fingerprint'] ??
                             rawManifest['native_fingerprint']) as String?)
+                        ?.trim() ??
+                    '';
+            remoteDartFp = ((iosPkg['dart_fingerprint'] ??
+                            rawManifest['dart_fingerprint']) as String?)
                         ?.trim() ??
                     '';
             remoteBuildId = ((iosPkg['build_id'] ?? rawManifest['build_id'])
@@ -588,14 +646,18 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
           (remoteNativeFp.isNotEmpty &&
               AppBuildInfo.nativeFingerprint.isNotEmpty &&
               remoteNativeFp != AppBuildInfo.nativeFingerprint);
-      final buildNewer =
-          (remoteBuild > 0 && remoteBuild > state.clientBuild) ||
-              (remoteBuild == state.clientBuild &&
-                  remoteBuildId.isNotEmpty &&
-                  AppBuildInfo.buildId.isNotEmpty &&
-                  AppBuildInfo.buildId != 'local' &&
-                  AppBuildInfo.buildId != 'dev' &&
-                  remoteBuildId != AppBuildInfo.buildId);
+      bool buildNewer = remoteBuild > 0 && remoteBuild > state.clientBuild;
+      if (!buildNewer && remoteBuild == state.clientBuild) {
+        if (remoteDartFp.isNotEmpty && AppBuildInfo.dartFingerprint.isNotEmpty) {
+          buildNewer = remoteDartFp != AppBuildInfo.dartFingerprint;
+        } else {
+          buildNewer = remoteBuildId.isNotEmpty &&
+              AppBuildInfo.buildId.isNotEmpty &&
+              AppBuildInfo.buildId != 'local' &&
+              AppBuildInfo.buildId != 'dev' &&
+              remoteBuildId != AppBuildInfo.buildId;
+        }
+      }
       if (!nativeChanged && !buildNewer) return null;
 
       return UpdateDecisionInfo(
@@ -682,6 +744,80 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         decision: decision,
         error: '热更新包拉取失败',
       );
+    }
+  }
+
+  Future<void> _refreshShorebirdStatus({bool silent = true}) async {
+    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return;
+    try {
+      if (!_shorebird.isAvailable) {
+        if (mounted) state = state.copyWith(shorebirdAvailable: false);
+        return;
+      }
+      final currentPatch = await _shorebird.readCurrentPatch();
+      final status = await _shorebird.checkForUpdate().timeout(
+            const Duration(seconds: 8),
+          );
+      if (!mounted) return;
+      final statusName = switch (status) {
+        UpdateStatus.outdated => 'outdated',
+        UpdateStatus.restartRequired => 'restartRequired',
+        UpdateStatus.upToDate => 'upToDate',
+        UpdateStatus.unavailable => '',
+      };
+      String? msg = state.statusMessage;
+      if (status == UpdateStatus.outdated) {
+        msg = '检测到 Dart 代码热更新补丁，点击即可免重装下载生效';
+      } else if (status == UpdateStatus.restartRequired) {
+        msg = '代码热更新补丁已就绪，重启 App 即可生效（免重装安装包）';
+      }
+      state = state.copyWith(
+        shorebirdAvailable: true,
+        shorebirdPatchNumber: currentPatch?.number,
+        clearShorebirdPatchNumber: currentPatch == null,
+        shorebirdPatchStatus: statusName,
+        bannerDismissed: (status == UpdateStatus.outdated ||
+                status == UpdateStatus.restartRequired)
+            ? false
+            : state.bannerDismissed,
+        statusMessage: msg,
+      );
+    } catch (_) {
+      if (!silent && mounted) {
+        // Keep primary Host check result clean even if Shorebird CDN is temporarily unreachable
+      }
+    }
+  }
+
+  Future<bool> downloadShorebirdPatch() async {
+    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS)) return false;
+    if (!_shorebird.isAvailable || state.patchingCodePush) return false;
+    state = state.copyWith(
+      patchingCodePush: true,
+      statusMessage: '正在下载代码热更新补丁（免重装）...',
+      clearError: true,
+    );
+    try {
+      await _shorebird.update().timeout(const Duration(seconds: 45));
+      if (!mounted) return true;
+      final cur = await _shorebird.readCurrentPatch();
+      if (!mounted) return true;
+      state = state.copyWith(
+        patchingCodePush: false,
+        shorebirdPatchNumber: cur?.number,
+        clearShorebirdPatchNumber: cur == null,
+        shorebirdPatchStatus: 'restartRequired',
+        statusMessage: '代码热更新补丁已安装，完全关闭并重启 App 即生效（免重装 APK/IPA）',
+        clearError: true,
+      );
+      return true;
+    } catch (e) {
+      if (!mounted) return false;
+      state = state.copyWith(
+        patchingCodePush: false,
+        error: '下载代码热更新补丁失败: $e',
+      );
+      return false;
     }
   }
 

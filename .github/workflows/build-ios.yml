@@ -17,6 +17,35 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect iOS Changes
+        id: changes
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "native_changed=true" >> "$GITHUB_OUTPUT"
+            echo "dart_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo "native_changed=true" >> "$GITHUB_OUTPUT"
+            echo "dart_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BEFORE" "${{ github.sha }}" || true)"
+          NATIVE="false"
+          DART="false"
+          if echo "$CHANGED" | grep -qE '^(client-app/pubspec\.yaml|client-app/shorebird\.yaml|client-app/assets/ios_live_activity/|scripts/patch_ios\.py|scripts/compute_update_manifest\.py|\.github/workflows/build-ios\.yml)$'; then
+            NATIVE="true"
+          fi
+          if echo "$CHANGED" | grep -qE '^client-app/(lib|assets)/'; then
+            DART="true"
+          fi
+          echo "native_changed=$NATIVE" >> "$GITHUB_OUTPUT"
+          echo "dart_changed=$DART" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v5
         with:
@@ -36,7 +65,12 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build Unsigned iOS Release IPA
+      - name: Build Unsigned iOS Release IPA or Shorebird OTA Patch
+        id: build_ios
+        env:
+          CI: "true"
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+          SHOREBIRD_APP_ID: ${{ secrets.SHOREBIRD_APP_ID }}
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:7}"
@@ -52,6 +86,20 @@ jobs:
           DART_DEFINES="$(python3 scripts/compute_update_manifest.py --print-dart-defines --build-id "$SHORT_SHA" --version "$CI_APP_VER" --build-number "$CI_BUILD_NUM")"
           echo "Using dart defines: $DART_DEFINES"
 
+          USE_SHOREBIRD="false"
+          if [ -n "${SHOREBIRD_TOKEN:-}" ] && [ -n "${SHOREBIRD_APP_ID:-}" ]; then
+            if ! command -v shorebird >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/shorebirdtech/install/main/install.sh -sSf | bash
+              export PATH="$HOME/.shorebird/bin:$PATH"
+            fi
+            USE_SHOREBIRD="true"
+            python3 - "$SHOREBIRD_APP_ID" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path("client-app/shorebird.yaml")
+          p.write_text(f"app_id: {sys.argv[1].strip()}\nauto_update: true\n", encoding="utf-8")
+          PY
+          fi
+
           cd client-app
           flutter create --platforms=ios --org com.example --project-name vibehelper_client .
           flutter pub get
@@ -65,33 +113,62 @@ jobs:
 
           flutter analyze --no-fatal-infos
           flutter test
-          flutter build ios --release --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES
 
-          APP_PATH="build/ios/iphoneos/Runner.app"
-          WIDGET_PATH="$APP_PATH/PlugIns/VibeIslandWidget.appex"
-          test -d "$APP_PATH"
-          test -d "$WIDGET_PATH"
-          FONT_COUNT="$(find "$WIDGET_PATH" -maxdepth 2 -name 'VibePet*.ttf' | wc -l | tr -d ' ')"
-          echo "Embedded VibeIslandWidget fonts: $FONT_COUNT"
-          test "$FONT_COUNT" -eq 9
+          BUILT_IPA="false"
+          NATIVE_CHANGED="${{ steps.changes.outputs.native_changed }}"
+          DART_CHANGED="${{ steps.changes.outputs.dart_changed }}"
+          if [ "$USE_SHOREBIRD" = "true" ]; then
+            if [ "$NATIVE_CHANGED" = "false" ] && [ "$DART_CHANGED" = "true" ]; then
+              echo "Pure Dart change on iOS; attempting Shorebird OTA patch..."
+              if shorebird patch ios --release-version=latest --no-codesign --track=stable --allow-build-flag-diffs $DART_DEFINES < /dev/null; then
+                echo "Shorebird iOS OTA patch published cleanly!"
+              else
+                echo "Shorebird iOS patch unavailable; falling back to Shorebird iOS release IPA."
+                shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES < /dev/null
+                BUILT_IPA="true"
+              fi
+            else
+              shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES < /dev/null
+              BUILT_IPA="true"
+            fi
+          else
+            flutter build ios --release --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES
+            BUILT_IPA="true"
+          fi
 
-          rm -rf Payload ../release
-          mkdir -p Payload ../release
-          cp -R "$APP_PATH" Payload/
-          zip -qry ../release/vibehelper-client-ios.ipa Payload
-          cd ..
-          python3 scripts/compute_update_manifest.py \
-            --build-id "$SHORT_SHA" \
-            --version "$CI_APP_VER" \
-            --build-number "$CI_BUILD_NUM" \
-            --publish-dir release \
-            --ios-ipa release/vibehelper-client-ios.ipa \
-            --altstore-out release/altstore-source.json \
-            --altstore-download-url "https://github.com/${{ github.repository }}/releases/download/ci-latest/vibehelper-client-ios.ipa" \
-            --icon-url "https://raw.githubusercontent.com/${{ github.repository }}/main/client-app/assets/android_icons/app_icon_512.png"
-          ls -lh release/vibehelper-client-ios.ipa release/manifest.json release/altstore-source.json
+          echo "built_ipa=$BUILT_IPA" >> "$GITHUB_OUTPUT"
+          if [ "$BUILT_IPA" = "true" ]; then
+            if [ -d "build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app" ]; then
+              APP_PATH="build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app"
+            else
+              APP_PATH="build/ios/iphoneos/Runner.app"
+            fi
+            WIDGET_PATH="$APP_PATH/PlugIns/VibeIslandWidget.appex"
+            test -d "$APP_PATH"
+            test -d "$WIDGET_PATH"
+            FONT_COUNT="$(find "$WIDGET_PATH" -maxdepth 2 -name 'VibePet*.ttf' | wc -l | tr -d ' ')"
+            echo "Embedded VibeIslandWidget fonts: $FONT_COUNT"
+            test "$FONT_COUNT" -eq 9
+
+            rm -rf Payload ../release
+            mkdir -p Payload ../release
+            cp -R "$APP_PATH" Payload/
+            zip -qry ../release/vibehelper-client-ios.ipa Payload
+            cd ..
+            python3 scripts/compute_update_manifest.py \
+              --build-id "$SHORT_SHA" \
+              --version "$CI_APP_VER" \
+              --build-number "$CI_BUILD_NUM" \
+              --publish-dir release \
+              --ios-ipa release/vibehelper-client-ios.ipa \
+              --altstore-out release/altstore-source.json \
+              --altstore-download-url "https://github.com/${{ github.repository }}/releases/download/ci-latest/vibehelper-client-ios.ipa" \
+              --icon-url "https://raw.githubusercontent.com/${{ github.repository }}/main/client-app/assets/android_icons/app_icon_512.png"
+            ls -lh release/vibehelper-client-ios.ipa release/manifest.json release/altstore-source.json
+          fi
 
       - name: Upload IPA Workflow Artifact
+        if: steps.build_ios.outputs.built_ipa == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: vibehelper-client-ios-ipa
@@ -102,6 +179,7 @@ jobs:
           retention-days: 30
 
       - name: Publish IPA to ci-latest Release
+        if: steps.build_ios.outputs.built_ipa == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
