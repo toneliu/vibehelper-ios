@@ -2,10 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vibehelper_client/features/stream/pcm_voice_gate.dart';
+import 'package:vibehelper_client/features/stream/remote_direct_ime.dart';
 import 'package:vibehelper_client/features/update/update_controller.dart';
 import 'package:vibehelper_client/protocol/messages.dart';
 
@@ -260,6 +262,58 @@ void main() {
       }));
       expect(parsedDraft, isA<DraftUpdateMessage>());
       expect((parsedDraft! as DraftUpdateMessage).sessionId, 'antigravity:sess-b');
+    });
+
+    test('RemoteDirectImeHelper streams committed ASCII/Chinese, Enter, Backspace and defers composing', () {
+      const s = RemoteDirectImeHelper.sentinel;
+
+      // Idle sentinel
+      expect(RemoteDirectImeHelper.processValue(RemoteDirectImeHelper.sentinelValue()), isNull);
+
+      // Mid-Pinyin composition is deferred until IME commits
+      final composing = RemoteDirectImeHelper.processValue(
+        const TextEditingValue(
+          text: '${s}nihao',
+          selection: TextSelection.collapsed(offset: 6),
+          composing: TextRange(start: 1, end: 6),
+        ),
+      );
+      expect(composing, isNull);
+
+      // Single ASCII char
+      final ascii = RemoteDirectImeHelper.processValue(
+        const TextEditingValue(text: '${s}a', selection: TextSelection.collapsed(offset: 2)),
+      );
+      expect(ascii?.text, 'a');
+      expect(ascii?.autoEnter, false);
+      expect(ascii?.resetToSentinel, true);
+
+      // Committed Chinese phrase
+      final zh = RemoteDirectImeHelper.processValue(
+        const TextEditingValue(text: '${s}你好世界', selection: TextSelection.collapsed(offset: 5)),
+      );
+      expect(zh?.text, '你好世界');
+      expect(zh?.autoEnter, false);
+
+      // Backspace deletes sentinel -> sends controlKey 'backspace'
+      final bs = RemoteDirectImeHelper.processValue(
+        const TextEditingValue(text: '', selection: TextSelection.collapsed(offset: 0)),
+      );
+      expect(bs?.controlKey, 'backspace');
+      expect(bs?.resetToSentinel, true);
+
+      // Standalone newline -> sends controlKey 'enter'
+      final enterOnly = RemoteDirectImeHelper.processValue(
+        const TextEditingValue(text: '$s\n', selection: TextSelection.collapsed(offset: 2)),
+      );
+      expect(enterOnly?.controlKey, 'enter');
+
+      // Text + trailing newline -> injects body with autoEnter=true
+      final withEnter = RemoteDirectImeHelper.processValue(
+        const TextEditingValue(text: '${s}ls\n', selection: TextSelection.collapsed(offset: 4)),
+      );
+      expect(withEnter?.text, 'ls');
+      expect(withEnter?.autoEnter, true);
     });
   });
 }
