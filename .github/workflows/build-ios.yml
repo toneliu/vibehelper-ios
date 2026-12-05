@@ -38,10 +38,10 @@ jobs:
           CHANGED="$(git diff --name-only "$BEFORE" "${{ github.sha }}" || true)"
           NATIVE="false"
           DART="false"
-          if echo "$CHANGED" | grep -qE '^(client-app/pubspec\.yaml|client-app/shorebird\.yaml|client-app/assets/ios_live_activity/|scripts/patch_ios\.py|scripts/compute_update_manifest\.py|\.github/workflows/build-ios\.yml)$'; then
+          if echo "$CHANGED" | grep -qE '^(client-app/pubspec\.yaml|client-app/shorebird\.yaml|client-app/assets/|scripts/patch_ios\.py|scripts/compute_update_manifest\.py)$'; then
             NATIVE="true"
           fi
-          if echo "$CHANGED" | grep -qE '^client-app/(lib|assets)/'; then
+          if echo "$CHANGED" | grep -qE '^client-app/lib/'; then
             DART="true"
           fi
           echo "native_changed=$NATIVE" >> "$GITHUB_OUTPUT"
@@ -121,19 +121,19 @@ jobs:
           if [ "$USE_SHOREBIRD" = "true" ]; then
             if [ "$NATIVE_CHANGED" = "false" ] && [ "$DART_CHANGED" = "true" ]; then
               echo "Pure Dart change on iOS; attempting Shorebird OTA patch..."
-              if shorebird patch ios --release-version=latest --no-codesign --track=stable --allow-build-flag-diffs $DART_DEFINES < /dev/null; then
+              if shorebird patch ios --release-version=latest --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES < /dev/null; then
                 echo "Shorebird iOS OTA patch published cleanly!"
               else
                 echo "Shorebird iOS patch unavailable; falling back to Shorebird iOS release IPA."
-                shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES < /dev/null
+                shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
                 BUILT_IPA="true"
               fi
             else
-              shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES < /dev/null
+              shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
               BUILT_IPA="true"
             fi
           else
-            flutter build ios --release --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES
+            flutter build ios --release --no-codesign --no-tree-shake-icons --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES
             BUILT_IPA="true"
           fi
 

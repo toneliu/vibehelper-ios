@@ -938,7 +938,7 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
-                          Icons.keyboard_double_arrow_down_rounded,
+                          Icons.arrow_downward_rounded,
                           size: 16,
                           color: iconColor,
                         ),
