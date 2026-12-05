@@ -2389,7 +2389,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       Expanded(
                         child: Text(
                           updateState.shorebirdPatchStatus == 'restartRequired'
-                              ? '代码热更新补丁已就绪（重启 App 即生效）'
+                              ? '代码热更新补丁${updateState.shorebirdNextPatchNumber != null ? ' #${updateState.shorebirdNextPatchNumber}' : ''} 已就绪（重启 App 即生效）'
                               : (updateState.shorebirdPatchStatus == 'outdated'
                                   ? '发现 Dart 代码热更新补丁（免重装升级）'
                                   : '发现新版 v${updateState.decision!.latestVersion}+${updateState.decision!.latestBuild}（需要重新安装）'),
@@ -2402,7 +2402,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         ),
                       ),
                       TextButton(
-                        onPressed: () => openAppUpdateSheet(context, ref, p),
+                        onPressed: () => openAppUpdateSheet(
+                          context,
+                          ref,
+                          p,
+                          hostProbe: _hostProbes[settings.activeHost.id],
+                        ),
                         style: TextButton.styleFrom(
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -2491,6 +2496,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         connected: connected,
                         settings: settings,
                         connSnap: connSnap,
+                        activeHostProbe: _hostProbes[settings.activeHost.id],
                         notifPermGranted: _notifPermGranted,
                         overlayPermGranted: _overlayPermGranted,
                         a11yIslandEnabled: _a11yIslandEnabled,

@@ -10,6 +10,7 @@ import '../../core/overlay_notifier.dart';
 import '../../core/theme.dart';
 import '../../core/vibe_socket_client.dart';
 import '../../protocol/messages.dart';
+import '../connection/connection_controller.dart';
 import '../reader/native_chat_view.dart';
 import '../update/update_controller.dart';
 import 'mobile_shared_widgets.dart';
@@ -30,12 +31,14 @@ class MobileMineTab extends ConsumerWidget {
     required this.onSyncOverlay,
     required this.onSyncKeepAlive,
     required this.onSwitchTab,
+    this.activeHostProbe,
   });
 
   final VibePalette palette;
   final bool connected;
   final AppSettings settings;
   final SocketSnapshot connSnap;
+  final HostHealthProbe? activeHostProbe;
   final bool notifPermGranted;
   final bool overlayPermGranted;
   final bool a11yIslandEnabled;
@@ -748,21 +751,44 @@ class MobileMineTab extends ConsumerWidget {
               builder: (context, ref, _) {
                 final upd = ref.watch(appUpdateProvider);
                 final hasReinstall = upd.decision?.isReinstall ?? false;
+                final needsPatch = upd.hasShorebirdPatchAction;
+                final iconColor = hasReinstall
+                    ? p.warning
+                    : (needsPatch ? p.success : p.accent);
+                final String subLabel;
+                if (hasReinstall) {
+                  subLabel =
+                      '发现新版安装包 v${upd.decision!.latestVersion}+${upd.decision!.latestBuild} · 需覆盖安装';
+                } else if (upd.shorebirdPatchStatus == 'restartRequired') {
+                  final nextNum = upd.shorebirdNextPatchNumber;
+                  subLabel =
+                      '代码热更补丁${nextNum != null ? ' #$nextNum' : ''} 已就绪 · 重启 App 生效';
+                } else if (upd.shorebirdPatchStatus == 'outdated') {
+                  subLabel = '发现新代码热更补丁 · 点击免重装升级';
+                } else {
+                  final patchStr = upd.shorebirdAvailable
+                      ? (upd.shorebirdPatchNumber != null
+                          ? ' · 代码补丁 #${upd.shorebirdPatchNumber}'
+                          : ' · 基础包')
+                      : '';
+                  subLabel =
+                      '基线 v${upd.clientVersion}+${upd.clientBuild}$patchStr · ${AppBuildInfo.buildId}';
+                }
                 return ListTile(
                   leading: Icon(
                     Icons.system_update_rounded,
                     size: 20,
-                    color: hasReinstall ? p.warning : p.accent,
+                    color: iconColor,
                   ),
                   title: Text('应用更新与热补丁',
                       style: TextStyle(fontSize: 14, color: p.text)),
                   subtitle: Text(
-                    hasReinstall
-                        ? '发现新版 v${upd.decision!.latestVersion}+${upd.decision!.latestBuild} · 需重新安装'
-                        : '当前 v${upd.clientVersion}+${upd.clientBuild} · 热补丁 #${upd.hotConfig.hotVersion}',
+                    subLabel,
                     style: TextStyle(
                       fontSize: 11.5,
-                      color: hasReinstall ? p.warning : p.muted,
+                      color: hasReinstall
+                          ? p.warning
+                          : (needsPatch ? p.success : p.muted),
                     ),
                   ),
                   trailing: upd.checking
@@ -772,20 +798,40 @@ class MobileMineTab extends ConsumerWidget {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : Icon(Icons.chevron_right_rounded, color: p.muted),
-                  onTap: () => openAppUpdateSheet(context, ref, p),
+                  onTap: () => openAppUpdateSheet(
+                    context,
+                    ref,
+                    p,
+                    hostProbe: activeHostProbe,
+                  ),
                 );
               },
             ),
             Divider(height: 1, color: p.border),
-            ListTile(
-              leading: Icon(Icons.info_outline_rounded, size: 20, color: p.accent),
-              title: Text('VibeHelper v${AppBuildInfo.appVersion}',
-                  style: TextStyle(
-                      fontSize: 14, fontWeight: FontWeight.w600, color: p.text)),
-              subtitle: Text(
-                'Electron CDP 零抢焦 · 双向会话同步 · 热更新与灵动岛协同',
-                style: TextStyle(fontSize: 11.5, color: p.muted),
-              ),
+            Consumer(
+              builder: (context, ref, _) {
+                final upd = ref.watch(appUpdateProvider);
+                final hostVer = activeHostProbe?.version.trim() ?? '';
+                final hostBid = activeHostProbe?.buildId.trim() ?? '';
+                final hostLabel = hostVer.isNotEmpty
+                    ? 'Host v$hostVer${hostBid.isNotEmpty ? ' ($hostBid)' : ''} · '
+                    : '';
+                return ListTile(
+                  leading: Icon(Icons.info_outline_rounded, size: 20, color: p.accent),
+                  title: Text(
+                    'VibeHelper v${upd.clientVersion}+${upd.clientBuild} (${AppBuildInfo.buildId})',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: p.text,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${hostLabel}Electron CDP 零抢焦 · 热更新与灵动岛协同',
+                    style: TextStyle(fontSize: 11.5, color: p.muted),
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -795,7 +841,12 @@ class MobileMineTab extends ConsumerWidget {
 }
 
 /// Shared modal sheet for checking updates and applying Shorebird / installer updates.
-void openAppUpdateSheet(BuildContext context, WidgetRef ref, VibePalette p) {
+void openAppUpdateSheet(
+  BuildContext context,
+  WidgetRef ref,
+  VibePalette p, {
+  HostHealthProbe? hostProbe,
+}) {
   unawaited(ref.read(appUpdateProvider.notifier).checkForUpdates());
   showModalBottomSheet<void>(
     context: context,
@@ -809,20 +860,35 @@ void openAppUpdateSheet(BuildContext context, WidgetRef ref, VibePalette p) {
         final upd = sheetRef.watch(appUpdateProvider);
         final ctrl = sheetRef.read(appUpdateProvider.notifier);
         final dec = upd.decision;
-        final badgeColor = dec == null
-            ? p.accent
-            : (dec.isReinstall
-                ? p.warning
-                : (dec.reason == 'hot_updated' || dec.isHotUpdate
-                    ? p.success
-                    : p.muted));
-        final badgeLabel = dec == null
-            ? '检查中'
-            : (dec.isReinstall
-                ? '系统判定：需要重新安装'
-                : (dec.reason == 'hot_updated' || dec.isHotUpdate
-                    ? '系统判定：免重装热更新'
-                    : '已是最新状态'));
+        final (badgeColor, badgeLabel) = switch (upd.badgeStatus) {
+          'syncing' => (p.accent, '检查/同步中'),
+          'reinstall' => (p.warning, '需更新安装包'),
+          'restartRequired' => (p.success, '热更待重启'),
+          'outdated' => (p.accent, '有代码热更新'),
+          'unreachable' => (p.warning, '热更中转异常'),
+          'hotUpdated' => (p.success, '参数已热更'),
+          _ => (p.success, '已是最新状态'),
+        };
+        final nfpShort = AppBuildInfo.nativeFingerprint.length > 8
+            ? AppBuildInfo.nativeFingerprint.substring(0, 8)
+            : AppBuildInfo.nativeFingerprint;
+        final curPatch = upd.shorebirdPatchNumber;
+        final nextPatch = upd.shorebirdNextPatchNumber;
+        final codePushDetail = !upd.shorebirdAvailable
+            ? '未激活（需安装 Shorebird 基础包）'
+            : [
+                '已启用',
+                curPatch != null ? '补丁 #$curPatch' : '基础包',
+                '构建 ${AppBuildInfo.buildId}',
+                if (upd.shorebirdPatchStatus == 'restartRequired')
+                  '→ 待生效${nextPatch != null ? '补丁 #$nextPatch' : '新补丁'}（重启生效）'
+                else if (upd.shorebirdPatchStatus == 'outdated')
+                  '（有新补丁可拉取）'
+                else if (upd.shorebirdUnreachable)
+                  '（Host 中转暂不可用）',
+              ].join(' · ');
+        final hostVer = hostProbe?.version.trim() ?? '';
+        final hostBid = hostProbe?.buildId.trim() ?? '';
 
         return SafeArea(
           child: Padding(
@@ -861,16 +927,12 @@ void openAppUpdateSheet(BuildContext context, WidgetRef ref, VibePalette p) {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '当前版本：v${upd.clientVersion}+${upd.clientBuild} · 原生代 #${AppBuildInfo.nativeVersion} · 配置热补 #${upd.hotConfig.hotVersion}',
-                        style: TextStyle(fontSize: 12, color: p.muted),
+                        '① 安装包基线：v${upd.clientVersion}+${upd.clientBuild} · 原生代 #${AppBuildInfo.nativeVersion}${nfpShort.isNotEmpty ? ' ($nfpShort)' : ''}',
+                        style: TextStyle(fontSize: 12, color: p.text),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 5),
                       Text(
-                        upd.shorebirdAvailable
-                            ? '代码热更：已启用'
-                                '${upd.shorebirdPatchNumber != null ? ' · 补丁 #${upd.shorebirdPatchNumber}' : ' · 基础包'}'
-                                '${upd.shorebirdPatchStatus == 'restartRequired' ? '（待重启生效）' : upd.shorebirdPatchStatus == 'outdated' ? '（有新补丁）' : upd.shorebirdUnreachable ? '（Host 热更中转暂不可用，请检查 Host 连接）' : ''}'
-                            : '代码热更：未激活（需安装 Shorebird 基础包）',
+                        '② 代码热更新：$codePushDetail',
                         style: TextStyle(
                           fontSize: 11.5,
                           color: upd.shorebirdUnreachable
@@ -884,11 +946,18 @@ void openAppUpdateSheet(BuildContext context, WidgetRef ref, VibePalette p) {
                               : FontWeight.normal,
                         ),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 5),
                       Text(
-                        '语音门限：峰值 ${upd.hotConfig.vadPeakThreshold} · RMS ${upd.hotConfig.vadRmsThreshold.round()} · 尾音 ${upd.hotConfig.vadHangoverMs}ms',
+                        '③ 动态参数包：配置 v${upd.hotConfig.hotVersion}（VAD 峰值 ${upd.hotConfig.vadPeakThreshold} / RMS ${upd.hotConfig.vadRmsThreshold.round()} / 尾音 ${upd.hotConfig.vadHangoverMs}ms）',
                         style: TextStyle(fontSize: 11.5, color: p.muted),
                       ),
+                      if (hostVer.isNotEmpty) ...[
+                        const SizedBox(height: 5),
+                        Text(
+                          '④ 桌面端 Host：v$hostVer${hostBid.isNotEmpty ? ' ($hostBid)' : ''}',
+                          style: TextStyle(fontSize: 11.5, color: p.muted),
+                        ),
+                      ],
                       if (upd.statusMessage != null) ...[
                         const SizedBox(height: 8),
                         Text(

@@ -171,6 +171,7 @@ class UpdateDecisionInfo {
     this.hotBundleUrl = '',
     this.hotSha256 = '',
     this.changelog = '',
+    this.otaBuildId = '',
   });
 
   final String action; // 'none' | 'hot_update' | 'reinstall' | 'reinstall_unavailable'
@@ -190,6 +191,7 @@ class UpdateDecisionInfo {
   final String hotBundleUrl;
   final String hotSha256;
   final String changelog;
+  final String otaBuildId;
 
   bool get isReinstall => action == 'reinstall';
   bool get isHotUpdate => action == 'hot_update';
@@ -215,6 +217,9 @@ class UpdateDecisionInfo {
         hotBundleUrl: (json['hot_bundle_url'] as String?) ?? '',
         hotSha256: (json['hot_sha256'] as String?) ?? '',
         changelog: (json['changelog'] as String?) ?? '',
+        otaBuildId: (json['ota_build_id'] as String?) ??
+            (json['build_id'] as String?) ??
+            '',
       );
 }
 
@@ -231,6 +236,7 @@ class AppUpdateState {
     this.bannerDismissed = false,
     this.shorebirdAvailable = false,
     this.shorebirdPatchNumber,
+    this.shorebirdNextPatchNumber,
     this.shorebirdPatchStatus = '',
     this.statusMessage,
     this.error,
@@ -247,6 +253,7 @@ class AppUpdateState {
   final bool bannerDismissed;
   final bool shorebirdAvailable;
   final int? shorebirdPatchNumber;
+  final int? shorebirdNextPatchNumber;
   final String shorebirdPatchStatus; // '' | 'upToDate' | 'outdated' | 'restartRequired' | 'unreachable'
   final String? statusMessage;
   final String? error;
@@ -256,6 +263,20 @@ class AppUpdateState {
       shorebirdPatchStatus == 'restartRequired';
 
   bool get shorebirdUnreachable => shorebirdPatchStatus == 'unreachable';
+
+  /// Unified priority status badge across native installer, Shorebird OTA, and hot config layers.
+  String get badgeStatus {
+    if (checking || downloading || patchingCodePush) return 'syncing';
+    if (decision != null && decision!.isReinstall) return 'reinstall';
+    if (shorebirdPatchStatus == 'restartRequired') return 'restartRequired';
+    if (shorebirdPatchStatus == 'outdated') return 'outdated';
+    if (shorebirdUnreachable) return 'unreachable';
+    if (decision != null &&
+        (decision!.isHotUpdate || decision!.reason == 'hot_updated')) {
+      return 'hotUpdated';
+    }
+    return 'upToDate';
+  }
 
   AppUpdateState copyWith({
     bool? checking,
@@ -272,6 +293,8 @@ class AppUpdateState {
     bool? shorebirdAvailable,
     int? shorebirdPatchNumber,
     bool clearShorebirdPatchNumber = false,
+    int? shorebirdNextPatchNumber,
+    bool clearShorebirdNextPatchNumber = false,
     String? shorebirdPatchStatus,
     String? statusMessage,
     bool clearStatus = false,
@@ -293,6 +316,9 @@ class AppUpdateState {
       shorebirdPatchNumber: clearShorebirdPatchNumber
           ? null
           : (shorebirdPatchNumber ?? this.shorebirdPatchNumber),
+      shorebirdNextPatchNumber: clearShorebirdNextPatchNumber
+          ? null
+          : (shorebirdNextPatchNumber ?? this.shorebirdNextPatchNumber),
       shorebirdPatchStatus: shorebirdPatchStatus ?? this.shorebirdPatchStatus,
       statusMessage:
           clearStatus ? null : (statusMessage ?? this.statusMessage),
@@ -352,11 +378,14 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         return;
       }
       final patch = await _shorebird.readCurrentPatch();
+      final nextPatch = await _shorebird.readNextPatch();
       if (!mounted) return;
       state = state.copyWith(
         shorebirdAvailable: true,
         shorebirdPatchNumber: patch?.number,
         clearShorebirdPatchNumber: patch == null,
+        shorebirdNextPatchNumber: nextPatch?.number,
+        clearShorebirdNextPatchNumber: nextPatch == null,
       );
     } catch (_) {
       // Safe no-op in non-Shorebird builds / headless tests
@@ -804,6 +833,8 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         shorebirdAvailable: true,
         shorebirdPatchNumber: currentPatch?.number,
         clearShorebirdPatchNumber: currentPatch == null,
+        shorebirdNextPatchNumber: nextPatch?.number,
+        clearShorebirdNextPatchNumber: nextPatch == null,
         shorebirdPatchStatus: statusName,
         bannerDismissed: (effectiveStatus == UpdateStatus.outdated ||
                 effectiveStatus == UpdateStatus.restartRequired)
@@ -850,6 +881,8 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         patchingCodePush: false,
         shorebirdPatchNumber: cur?.number,
         clearShorebirdPatchNumber: cur == null,
+        shorebirdNextPatchNumber: next?.number,
+        clearShorebirdNextPatchNumber: next == null,
         shorebirdPatchStatus: 'restartRequired',
         statusMessage: '代码热更新补丁已安装，完全关闭并重启 App 即生效（免重装 APK/IPA）',
         clearError: true,

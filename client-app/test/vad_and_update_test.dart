@@ -339,5 +339,51 @@ void main() {
       expect(stMsg.systemAudioActive, true);
       expect(stMsg.status, 'streaming');
     });
+
+    test('AppUpdateState badgeStatus & shorebirdNextPatchNumber clarify all layers', () {
+      const baseDecision = UpdateDecisionInfo(
+        action: 'none',
+        reason: 'up_to_date',
+        reasonText: 'ok',
+        installMethod: 'apk_in_app',
+        latestVersion: '0.7.117',
+        latestBuild: 117,
+        nativeVersion: 10,
+        packageAvailable: true,
+      );
+
+      final parsed = UpdateDecisionInfo.fromJson({
+        'action': 'none',
+        'reason': 'up_to_date',
+        'latest_version': '0.7.117',
+        'latest_build': 117,
+        'native_version': 10,
+        'ota_build_id': '2ac5bee',
+      });
+      expect(parsed.otaBuildId, '2ac5bee');
+
+      const sIdle = AppUpdateState(decision: baseDecision, shorebirdAvailable: true, shorebirdPatchNumber: 4, shorebirdPatchStatus: 'upToDate');
+      expect(sIdle.badgeStatus, 'upToDate');
+
+      expect(sIdle.copyWith(checking: true).badgeStatus, 'syncing');
+      expect(sIdle.copyWith(shorebirdPatchStatus: 'outdated').badgeStatus, 'outdated');
+      expect(sIdle.copyWith(shorebirdPatchStatus: 'unreachable').badgeStatus, 'unreachable');
+
+      final sRestart = sIdle.copyWith(shorebirdPatchStatus: 'restartRequired', shorebirdNextPatchNumber: 5);
+      expect(sRestart.badgeStatus, 'restartRequired');
+      expect(sRestart.shorebirdNextPatchNumber, 5);
+      expect(sRestart.copyWith(clearShorebirdNextPatchNumber: true).shorebirdNextPatchNumber, isNull);
+
+      final sHot = sIdle.copyWith(
+        decision: UpdateDecisionInfo.fromJson({'action': 'hot_update', 'reason': 'hot_bundle_updated'}),
+      );
+      expect(sHot.badgeStatus, 'hotUpdated');
+
+      final sReinstall = sIdle.copyWith(
+        shorebirdPatchStatus: 'restartRequired',
+        decision: UpdateDecisionInfo.fromJson({'action': 'reinstall', 'reason': 'native_changed'}),
+      );
+      expect(sReinstall.badgeStatus, 'reinstall');
+    });
   });
 }

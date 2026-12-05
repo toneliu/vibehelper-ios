@@ -2,6 +2,16 @@ name: Build VibeHelper iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Build mode (auto/ota_patch/full_release)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - ota_patch
+          - full_release
   push:
     branches:
       - main
@@ -17,56 +27,49 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
 
-      - name: Detect iOS Changes
+      - name: Decide iOS Client Action (Fingerprint vs ci-latest Manifest)
         id: changes
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            echo "native_changed=true" >> "$GITHUB_OUTPUT"
-            echo "dart_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            MODE="full_release"
           fi
-          BEFORE="${{ github.event.before }}"
-          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-            echo "native_changed=true" >> "$GITHUB_OUTPUT"
-            echo "dart_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CHANGED="$(git diff --name-only "$BEFORE" "${{ github.sha }}" || true)"
-          NATIVE="false"
-          DART="false"
-          if echo "$CHANGED" | grep -qE '^(client-app/pubspec\.yaml|client-app/shorebird\.yaml|client-app/assets/|scripts/patch_ios\.py|scripts/compute_update_manifest\.py)$'; then
-            NATIVE="true"
-          fi
-          if echo "$CHANGED" | grep -qE '^client-app/lib/'; then
-            DART="true"
-          fi
-          echo "native_changed=$NATIVE" >> "$GITHUB_OUTPUT"
-          echo "dart_changed=$DART" >> "$GITHUB_OUTPUT"
+          python3 scripts/compute_update_manifest.py \
+            --decide-ci-action \
+            --platform ios \
+            --published-manifest "https://github.com/${{ github.repository }}/releases/download/ci-latest/manifest.json" \
+            --mode "$MODE" \
+            --run-number "${GITHUB_RUN_NUMBER:-7}" \
+            --build-id "${GITHUB_SHA:0:7}" \
+            --github-output "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v5
+        if: steps.changes.outputs.should_build == 'true'
         with:
           python-version: "3.11"
 
       - uses: ruby/setup-ruby@v1
+        if: steps.changes.outputs.should_build == 'true'
         with:
           ruby-version: "3.3"
 
       - name: Install xcodeproj gem
+        if: steps.changes.outputs.should_build == 'true'
         run: |
           gem install xcodeproj --no-document
           ruby -e "require 'xcodeproj'; puts 'xcodeproj ' + Xcodeproj::VERSION"
 
       - uses: subosito/flutter-action@v2
+        if: steps.changes.outputs.should_build == 'true'
         with:
           channel: stable
           cache: true
 
       - name: Build Unsigned iOS Release IPA or Shorebird OTA Patch
         id: build_ios
+        if: steps.changes.outputs.should_build == 'true'
         env:
           CI: "true"
           SHOREBIRD_HOSTED_URL: "https://api.shorebird.dev"
@@ -75,15 +78,13 @@ jobs:
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          BASE_INFO="$(python3 -c 'import pathlib,re; m=re.search(r"^version:\s*([0-9]+)\.([0-9]+)\.[0-9]+\+([0-9]+)", pathlib.Path("client-app/pubspec.yaml").read_text(encoding="utf-8"), re.M); print(f"{m.group(1)}.{m.group(2)} {m.group(3)}" if m else "0.7 7")')"
-          MAJOR_MINOR="${BASE_INFO%% *}"
-          PUBSPEC_BUILD="${BASE_INFO##* }"
-          RUN_NUM="${GITHUB_RUN_NUMBER:-7}"
-          CI_BUILD_NUM=$(( RUN_NUM > PUBSPEC_BUILD ? RUN_NUM : PUBSPEC_BUILD ))
-          CI_APP_VER="${MAJOR_MINOR}.${CI_BUILD_NUM}"
+          ACTION="${{ steps.changes.outputs.action }}"
+          TARGET_REL="${{ steps.changes.outputs.target_release }}"
+          CI_APP_VER="${{ steps.changes.outputs.app_ver }}"
+          CI_BUILD_NUM="${{ steps.changes.outputs.build_num }}"
           export VH_MARKETING_VERSION="$CI_APP_VER"
           export VH_BUILD_NUMBER="$CI_BUILD_NUM"
-          echo "Using iOS CI version=${CI_APP_VER}+${CI_BUILD_NUM}"
+          echo "Using iOS CI action=$ACTION target_release=$TARGET_REL version=${CI_APP_VER}+${CI_BUILD_NUM}"
           DART_DEFINES="$(python3 scripts/compute_update_manifest.py --print-dart-defines --build-id "$SHORT_SHA" --version "$CI_APP_VER" --build-number "$CI_BUILD_NUM")"
           echo "Using dart defines: $DART_DEFINES"
 
@@ -116,65 +117,40 @@ jobs:
           flutter test
 
           BUILT_IPA="false"
-          NATIVE_CHANGED="${{ steps.changes.outputs.native_changed }}"
-          DART_CHANGED="${{ steps.changes.outputs.dart_changed }}"
+          UPDATED_MANIFEST="false"
           if [ "$USE_SHOREBIRD" = "true" ]; then
-            if [ "$NATIVE_CHANGED" = "false" ] && [ "$DART_CHANGED" = "true" ]; then
-              echo "Pure Dart change on iOS; checking published ci-latest iOS base release..."
-              IOS_MANIFEST_URL="https://github.com/${{ github.repository }}/releases/download/ci-latest/manifest.json"
-              BASE_MATCH="$(python3 - "$IOS_MANIFEST_URL" <<'PY'
-          import json, subprocess, sys, urllib.request
-
-          cur = json.loads(subprocess.check_output(["python3", "../scripts/compute_update_manifest.py", "--print-json"], text=True))
-          c_nv = int(cur.get("native_version") or 0)
-          c_nfp = str(cur.get("native_fingerprint") or "").strip()
-          ios_pkg = {}
-          try:
-              req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "VibeHelper-CI"})
-              with urllib.request.urlopen(req, timeout=10) as resp:
-                  m = json.loads(resp.read().decode("utf-8"))
-              ios_pkg = (m.get("packages") or {}).get("ios") or {}
-          except Exception:
-              ios_pkg = {}
-          i_ver = str(ios_pkg.get("version") or "").strip()
-          i_bld = int(ios_pkg.get("build_number") or 0)
-          i_nv = int(ios_pkg.get("native_version") or 0)
-          i_nfp = str(ios_pkg.get("native_fingerprint") or "").strip()
-          compat = bool(i_ver and i_bld > 0 and i_nv == c_nv and i_nfp and i_nfp == c_nfp)
-          print(f"{'true' if compat else 'false'}|{i_ver}|{i_bld}")
-          PY
-          )"
-              IFS='|' read -r HAS_COMPATIBLE_BASE IOS_VER IOS_BUILD <<< "$BASE_MATCH"
-              if [ "$HAS_COMPATIBLE_BASE" = "true" ]; then
-                TARGET_REL="${IOS_VER}+${IOS_BUILD}"
-                PATCH_DEFINES="$(python3 ../scripts/compute_update_manifest.py --print-dart-defines --build-id "$SHORT_SHA" --version "$IOS_VER" --build-number "$IOS_BUILD")"
-                echo "Found compatible iOS release $TARGET_REL; publishing Shorebird iOS OTA patch (retries, no IPA fallback)..."
-                PATCH_OK="false"
-                for attempt in 1 2 3; do
-                  echo "Shorebird iOS OTA patch attempt $attempt/3 targeting release $TARGET_REL..."
-                  if shorebird patch ios --release-version="$TARGET_REL" --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $PATCH_DEFINES < /dev/null; then
-                    PATCH_OK="true"
-                    break
-                  fi
-                  echo "Attempt $attempt failed; waiting 5s before retry..."
-                  sleep 5
-                done
-                if [ "$PATCH_OK" != "true" ]; then
-                  echo "ERROR: Shorebird iOS OTA patch failed for active release $TARGET_REL; aborting without IPA fallback."
-                  exit 1
-                fi
-                echo "Shorebird iOS OTA patch published cleanly for $TARGET_REL!"
-              else
-                echo "No compatible published iOS base release found; trying Shorebird patch --release-version=latest with IPA fallback..."
-                if shorebird patch ios --release-version=latest --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES < /dev/null; then
-                  echo "Shorebird iOS OTA patch published cleanly!"
-                else
-                  echo "Shorebird iOS patch unavailable; falling back to Shorebird iOS release IPA."
-                  shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
-                  BUILT_IPA="true"
-                fi
+            if [ "$ACTION" = "ota_patch" ]; then
+              if [ -z "$TARGET_REL" ]; then
+                echo "ERROR: action=ota_patch requires non-empty target_release."
+                exit 1
               fi
+              echo "Publishing Shorebird iOS OTA patch targeting $TARGET_REL (retries=3, no IPA fallback)..."
+              PATCH_OK="false"
+              for attempt in 1 2 3; do
+                echo "Shorebird iOS OTA patch attempt $attempt/3 targeting release $TARGET_REL..."
+                if shorebird patch ios --release-version="$TARGET_REL" --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES < /dev/null; then
+                  PATCH_OK="true"
+                  break
+                fi
+                echo "Attempt $attempt failed; waiting 5s before retry..."
+                sleep 5
+              done
+              if [ "$PATCH_OK" != "true" ]; then
+                echo "ERROR: Shorebird iOS OTA patch failed after 3 attempts for active release $TARGET_REL; aborting without IPA fallback."
+                exit 1
+              fi
+              mkdir -p ../release
+              IOS_MANIFEST_URL="https://github.com/${{ github.repository }}/releases/download/ci-latest/manifest.json"
+              curl -fsSL "$IOS_MANIFEST_URL" -o ../release/manifest.json || true
+              python3 ../scripts/compute_update_manifest.py \
+                --record-ota-patch \
+                --publish-dir ../release \
+                --platform ios \
+                --build-id "$SHORT_SHA"
+              UPDATED_MANIFEST="true"
+              echo "Shorebird iOS OTA patch published cleanly for $TARGET_REL!"
             else
+              echo "Building full Shorebird iOS release IPA (${CI_APP_VER}+${CI_BUILD_NUM})..."
               shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
               BUILT_IPA="true"
             fi
@@ -184,6 +160,7 @@ jobs:
           fi
 
           echo "built_ipa=$BUILT_IPA" >> "$GITHUB_OUTPUT"
+          echo "updated_manifest=$UPDATED_MANIFEST" >> "$GITHUB_OUTPUT"
           if [ "$BUILT_IPA" = "true" ]; then
             if [ -d "build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app" ]; then
               APP_PATH="build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app"
@@ -243,3 +220,9 @@ jobs:
             release/altstore-source.json \
             --repo "${{ github.repository }}" \
             --clobber
+
+      - name: Update ci-latest Manifest after iOS OTA Patch
+        if: steps.changes.outputs.should_build == 'true' && steps.build_ios.outputs.built_ipa != 'true' && steps.build_ios.outputs.updated_manifest == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload ci-latest release/manifest.json --repo "${{ github.repository }}" --clobber || true
