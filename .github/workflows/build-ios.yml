@@ -194,29 +194,7 @@ jobs:
               --altstore-out release/altstore-source.json \
               --altstore-download-url "https://github.com/${{ github.repository }}/releases/download/ci-latest/vibehelper-client-ios.ipa" \
               --icon-url "https://raw.githubusercontent.com/${{ github.repository }}/main/client-app/assets/android_icons/app_icon_512.png"
-            python3 - <<'PY'
-            import json
-            from pathlib import Path
-
-            MIRROR = "https://edgeone.gh-proxy.org/"
-            src = json.loads(Path("release/altstore-source.json").read_text(encoding="utf-8"))
-            src["name"] = "VibeHelper (国内镜像加速)"
-            src["subtitle"] = "VibeHelper iOS 自动构建更新源 (EdgeOne 镜像加速)"
-            if src.get("iconURL") and src["iconURL"].startswith("https://") and not src["iconURL"].startswith(MIRROR):
-                src["iconURL"] = MIRROR + src["iconURL"]
-            for app in src.get("apps") or []:
-                u = app.get("iconURL") or ""
-                if u.startswith("https://") and not u.startswith(MIRROR):
-                    app["iconURL"] = MIRROR + u
-                for v in app.get("versions") or []:
-                    d = v.get("downloadURL") or ""
-                    if d.startswith("https://") and not d.startswith(MIRROR):
-                        v["downloadURL"] = MIRROR + d
-            Path("release/altstore-source-mirror.json").write_text(
-                json.dumps(src, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            PY
+            python3 -c 'import json, pathlib; m="https://edgeone.gh-proxy.org/"; p=pathlib.Path("release/altstore-source.json"); s=json.loads(p.read_text("utf-8")); s["name"]="VibeHelper (国内镜像加速)"; s["subtitle"]="VibeHelper iOS 自动构建更新源 (EdgeOne 镜像加速)"; f=lambda u: m+u if isinstance(u,str) and u.startswith("https://") and not u.startswith(m) else u; s["iconURL"]=f(s.get("iconURL","")); [a.update({"iconURL":f(a.get("iconURL",""))}) or [v.update({"downloadURL":f(v.get("downloadURL",""))}) for v in a.get("versions") or []] for a in s.get("apps") or []]; pathlib.Path("release/altstore-source-mirror.json").write_text(json.dumps(s, ensure_ascii=False, indent=2)+"\n", "utf-8")'
             ls -lh release/vibehelper-client-ios.ipa release/manifest.json release/altstore-source.json release/altstore-source-mirror.json
           fi
 
