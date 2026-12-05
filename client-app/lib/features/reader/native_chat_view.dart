@@ -918,40 +918,43 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
             child: AnimatedOpacity(
               opacity: st.visible ? 1.0 : 0.0,
               duration: const Duration(milliseconds: 160),
-              child: Material(
-                color: bg,
-                elevation: 4,
-                shadowColor: Colors.black.withValues(alpha: 0.25),
-                borderRadius: BorderRadius.circular(999),
-                child: InkWell(
-                  key: const ValueKey('vh_jump_latest_btn'),
+              child: Tooltip(
+                message: '直达最新消息',
+                child: Material(
+                  color: bg,
+                  elevation: 4,
+                  shadowColor: Colors.black.withValues(alpha: 0.25),
                   borderRadius: BorderRadius.circular(999),
-                  onTap: st.visible ? () => unawaited(scrollToLatest()) : null,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 7),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: borderColor),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.arrow_downward_rounded,
-                          size: 16,
-                          color: iconColor,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          label,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: fg,
+                  child: InkWell(
+                    key: const ValueKey('vh_jump_latest_btn'),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: st.visible ? () => unawaited(scrollToLatest()) : null,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 7),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: borderColor),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.arrow_downward_rounded,
+                            size: 16,
+                            color: iconColor,
                           ),
-                        ),
-                      ],
+                          const SizedBox(width: 4),
+                          Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: fg,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

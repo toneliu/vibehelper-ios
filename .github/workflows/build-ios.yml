@@ -120,13 +120,59 @@ jobs:
           DART_CHANGED="${{ steps.changes.outputs.dart_changed }}"
           if [ "$USE_SHOREBIRD" = "true" ]; then
             if [ "$NATIVE_CHANGED" = "false" ] && [ "$DART_CHANGED" = "true" ]; then
-              echo "Pure Dart change on iOS; attempting Shorebird OTA patch..."
-              if shorebird patch ios --release-version=latest --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES < /dev/null; then
-                echo "Shorebird iOS OTA patch published cleanly!"
+              echo "Pure Dart change on iOS; checking published ci-latest iOS base release..."
+              IOS_MANIFEST_URL="https://github.com/${{ github.repository }}/releases/download/ci-latest/manifest.json"
+              BASE_MATCH="$(python3 - "$IOS_MANIFEST_URL" <<'PY'
+          import json, subprocess, sys, urllib.request
+
+          cur = json.loads(subprocess.check_output(["python3", "../scripts/compute_update_manifest.py", "--print-json"], text=True))
+          c_nv = int(cur.get("native_version") or 0)
+          c_nfp = str(cur.get("native_fingerprint") or "").strip()
+          ios_pkg = {}
+          try:
+              req = urllib.request.Request(sys.argv[1], headers={"User-Agent": "VibeHelper-CI"})
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  m = json.loads(resp.read().decode("utf-8"))
+              ios_pkg = (m.get("packages") or {}).get("ios") or {}
+          except Exception:
+              ios_pkg = {}
+          i_ver = str(ios_pkg.get("version") or "").strip()
+          i_bld = int(ios_pkg.get("build_number") or 0)
+          i_nv = int(ios_pkg.get("native_version") or 0)
+          i_nfp = str(ios_pkg.get("native_fingerprint") or "").strip()
+          compat = bool(i_ver and i_bld > 0 and i_nv == c_nv and i_nfp and i_nfp == c_nfp)
+          print(f"{'true' if compat else 'false'}|{i_ver}|{i_bld}")
+          PY
+          )"
+              IFS='|' read -r HAS_COMPATIBLE_BASE IOS_VER IOS_BUILD <<< "$BASE_MATCH"
+              if [ "$HAS_COMPATIBLE_BASE" = "true" ]; then
+                TARGET_REL="${IOS_VER}+${IOS_BUILD}"
+                PATCH_DEFINES="$(python3 ../scripts/compute_update_manifest.py --print-dart-defines --build-id "$SHORT_SHA" --version "$IOS_VER" --build-number "$IOS_BUILD")"
+                echo "Found compatible iOS release $TARGET_REL; publishing Shorebird iOS OTA patch (retries, no IPA fallback)..."
+                PATCH_OK="false"
+                for attempt in 1 2 3; do
+                  echo "Shorebird iOS OTA patch attempt $attempt/3 targeting release $TARGET_REL..."
+                  if shorebird patch ios --release-version="$TARGET_REL" --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $PATCH_DEFINES < /dev/null; then
+                    PATCH_OK="true"
+                    break
+                  fi
+                  echo "Attempt $attempt failed; waiting 5s before retry..."
+                  sleep 5
+                done
+                if [ "$PATCH_OK" != "true" ]; then
+                  echo "ERROR: Shorebird iOS OTA patch failed for active release $TARGET_REL; aborting without IPA fallback."
+                  exit 1
+                fi
+                echo "Shorebird iOS OTA patch published cleanly for $TARGET_REL!"
               else
-                echo "Shorebird iOS patch unavailable; falling back to Shorebird iOS release IPA."
-                shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
-                BUILT_IPA="true"
+                echo "No compatible published iOS base release found; trying Shorebird patch --release-version=latest with IPA fallback..."
+                if shorebird patch ios --release-version=latest --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES < /dev/null; then
+                  echo "Shorebird iOS OTA patch published cleanly!"
+                else
+                  echo "Shorebird iOS patch unavailable; falling back to Shorebird iOS release IPA."
+                  shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
+                  BUILT_IPA="true"
+                fi
               fi
             else
               shorebird release ios --no-codesign --build-name "$CI_APP_VER" --build-number "$CI_BUILD_NUM" $DART_DEFINES -- --no-tree-shake-icons < /dev/null
