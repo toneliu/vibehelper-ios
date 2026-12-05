@@ -100,6 +100,13 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   Color _tapRippleColor = const Color(0xFF4F7CFF);
   int _tapRippleSeq = 0;
   Timer? _tapRippleTimer;
+  // Preserved so _MobileVibePageState AOT field offsets match 0.7.44+44 / 0.7.117+117 base releases for Shorebird iOS mixed-mode patching.
+  // ignore: prefer_final_fields, unused_field
+  DateTime _lastDragMoveAt = DateTime.fromMillisecondsSinceEpoch(0);
+  // ignore: prefer_final_fields, unused_field
+  double _scrollAccumX = 0.0;
+  // ignore: prefer_final_fields, unused_field
+  double _scrollAccumY = 0.0;
   bool _showPlusMenu = false;
   bool _uploadingFile = false;
   bool _holdingMic = false;
@@ -1243,6 +1250,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   // ---------------------------------------------------------------------------
 
   void _switchToTab(int nextTab, {bool skipContentFetch = false}) {
+    nextTab = nextTab.clamp(0, 4);
     if (_tabIndex == nextTab) return;
     final prevTab = _tabIndex;
     setState(() {
@@ -2416,9 +2424,10 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
               // 2. Active Tab Body
               Expanded(
                 child: IndexedStack(
-                  index: _tabIndex,
+                  index: _tabIndex.clamp(0, 4),
                   children: [
                     RepaintBoundary(
+                      key: const ValueKey('vh_tab_body_0'),
                       child: _buildChatTab(
                         p: p,
                         contentState: contentState,
@@ -2430,6 +2439,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                     ),
                     RepaintBoundary(
+                      key: const ValueKey('vh_tab_body_1'),
                       child: MobileScreenTab(
                         palette: p,
                         connected: connected,
@@ -2592,12 +2602,13 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                     ),
                     RepaintBoundary(
+                      key: const ValueKey('vh_tab_body_2'),
                       child: RemoteTerminalView(
                         wsUrl: settings.wsUrl,
                         token: settings.token,
                         tlsCertSha256: settings.activeHost.tlsCertSha256,
                         hostConnected: connected,
-                        isActiveTab: _tabIndex == 2,
+                        isActiveTab: _tabIndex.clamp(0, 4) == 2,
                         hostOs: connSnap.hostInfo?.os ?? '',
                         palette: p,
                         onOpenFiles: (cwd) =>
@@ -2607,13 +2618,14 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                     ),
                     RepaintBoundary(
+                      key: const ValueKey('vh_tab_body_3'),
                       child: MobileHostTab(
                         palette: p,
                         connected: connected,
                         settings: settings,
                         winState: winState,
                         liveHostInfo: connSnap.hostInfo,
-                        isVisible: _tabIndex == 3,
+                        isVisible: _tabIndex.clamp(0, 4) == 3,
                         hostProbes: _hostProbes,
                         probingHosts: _probingHosts,
                         ideApps: _ideApps,
@@ -2634,6 +2646,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                     ),
                     RepaintBoundary(
+                      key: const ValueKey('vh_tab_body_4'),
                       child: MobileMineTab(
                         palette: p,
                         connected: connected,
@@ -2674,7 +2687,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         ),
       ),
       bottomNavigationBar:
-          (_tabIndex == 1 && _screenImmersive) ? null : _buildBottomNavBar(p),
+          (_tabIndex.clamp(0, 4) == 1 && _screenImmersive) ? null : _buildBottomNavBar(p),
     );
   }
 
@@ -4318,10 +4331,12 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   // ---------------------------------------------------------------------------
 
   Widget _buildBottomNavBar(VibePalette p) {
+    final activeIdx = _tabIndex.clamp(0, 4);
     Widget navItem(int idx, IconData icon, IconData activeIcon, String label) {
-      final active = _tabIndex == idx;
+      final active = activeIdx == idx;
       final color = active ? (p.isDark ? p.accent : p.text) : p.muted;
       return Expanded(
+        key: ValueKey('vh_nav_item_$idx'),
         child: InkWell(
           onTap: () {
             HapticFeedback.selectionClick();

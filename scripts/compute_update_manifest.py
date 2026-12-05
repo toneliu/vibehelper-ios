@@ -156,6 +156,8 @@ def decide_ci_action(
         pub_nv = 0
     pub_nfp = str(pkg.get("native_fingerprint") or "").strip()
     pub_ota_dfp = str(pkg.get("ota_dart_fingerprint") or pkg.get("dart_fingerprint") or "").strip()
+    pub_base_bid = str(pkg.get("build_id") or "").strip()
+    pub_base_dfp = str(pkg.get("dart_fingerprint") or "").strip()
 
     meta = compute_metadata(repo_root, build_id=build_id)
     pubspec_ver, pubspec_build = read_pubspec_version(repo_root)
@@ -225,6 +227,8 @@ def decide_ci_action(
         "native_fingerprint": meta["native_fingerprint"],
         "dart_fingerprint": meta["dart_fingerprint"],
         "published_ota_dart_fingerprint": pub_ota_dfp,
+        "base_build_id": pub_base_bid,
+        "base_dart_fp": pub_base_dfp,
         "has_compatible_base": has_compat_base,
     }
 
@@ -335,6 +339,7 @@ def main() -> int:
     parser.add_argument("--build-id", default="", help="Override git short SHA build ID")
     parser.add_argument("--version", default="", help="Override semantic version string (e.g. 0.7.18)")
     parser.add_argument("--build-number", type=int, default=0, help="Override integer build number (e.g. 18)")
+    parser.add_argument("--dart-fp", default="", help="Optional dart_fingerprint override for --print-dart-defines")
     parser.add_argument("--print-dart-defines", action="store_true")
     parser.add_argument("--print-json", action="store_true")
     parser.add_argument("--print-host-version", action="store_true")
@@ -383,6 +388,8 @@ def main() -> int:
                 f"app_ver={decision['app_ver']}",
                 f"build_num={decision['build_num']}",
                 f"host_version={decision['host_version']}",
+                f"base_build_id={decision['base_build_id']}",
+                f"base_dart_fp={decision['base_dart_fp']}",
             ]
             with gh_out.open("a", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
@@ -427,12 +434,13 @@ def main() -> int:
         return 0
 
     if args.print_dart_defines:
+        eff_dfp = (args.dart_fp or "").strip() or meta["dart_fingerprint"]
         flags = [
             f"--dart-define=VH_APP_VERSION={meta['version']}",
             f"--dart-define=VH_BUILD_NUMBER={meta['build_number']}",
             f"--dart-define=VH_NATIVE_VERSION={meta['native_version']}",
             f"--dart-define=VH_NATIVE_FP={meta['native_fingerprint']}",
-            f"--dart-define=VH_DART_FP={meta['dart_fingerprint']}",
+            f"--dart-define=VH_DART_FP={eff_dfp}",
             f"--dart-define=VH_BUILD_ID={meta['build_id']}",
         ]
         print(" ".join(flags))

@@ -82,10 +82,16 @@ jobs:
           TARGET_REL="${{ steps.changes.outputs.target_release }}"
           CI_APP_VER="${{ steps.changes.outputs.app_ver }}"
           CI_BUILD_NUM="${{ steps.changes.outputs.build_num }}"
+          BASE_BUILD_ID="${{ steps.changes.outputs.base_build_id }}"
+          BASE_DART_FP="${{ steps.changes.outputs.base_dart_fp }}"
           export VH_MARKETING_VERSION="$CI_APP_VER"
           export VH_BUILD_NUMBER="$CI_BUILD_NUM"
           echo "Using iOS CI action=$ACTION target_release=$TARGET_REL version=${CI_APP_VER}+${CI_BUILD_NUM}"
-          DART_DEFINES="$(python3 scripts/compute_update_manifest.py --print-dart-defines --build-id "$SHORT_SHA" --version "$CI_APP_VER" --build-number "$CI_BUILD_NUM")"
+          if [ "$ACTION" = "ota_patch" ] && [ -n "$BASE_BUILD_ID" ] && [ -n "$BASE_DART_FP" ]; then
+            DART_DEFINES="$(python3 scripts/compute_update_manifest.py --print-dart-defines --build-id "$BASE_BUILD_ID" --dart-fp "$BASE_DART_FP" --version "$CI_APP_VER" --build-number "$CI_BUILD_NUM")"
+          else
+            DART_DEFINES="$(python3 scripts/compute_update_manifest.py --print-dart-defines --build-id "$SHORT_SHA" --version "$CI_APP_VER" --build-number "$CI_BUILD_NUM")"
+          fi
           echo "Using dart defines: $DART_DEFINES"
 
           USE_SHOREBIRD="false"
@@ -128,7 +134,7 @@ jobs:
               PATCH_OK="false"
               for attempt in 1 2 3; do
                 echo "Shorebird iOS OTA patch attempt $attempt/3 targeting release $TARGET_REL..."
-                if shorebird patch ios --release-version="$TARGET_REL" --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES < /dev/null; then
+                if shorebird patch ios --release-version="$TARGET_REL" --no-codesign --track=stable --allow-build-flag-diffs --allow-asset-diffs $DART_DEFINES -- --no-tree-shake-icons < /dev/null; then
                   PATCH_OK="true"
                   break
                 fi
