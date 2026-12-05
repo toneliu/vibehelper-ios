@@ -188,7 +188,30 @@ jobs:
               --altstore-out release/altstore-source.json \
               --altstore-download-url "https://github.com/${{ github.repository }}/releases/download/ci-latest/vibehelper-client-ios.ipa" \
               --icon-url "https://raw.githubusercontent.com/${{ github.repository }}/main/client-app/assets/android_icons/app_icon_512.png"
-            ls -lh release/vibehelper-client-ios.ipa release/manifest.json release/altstore-source.json
+            python3 - <<'PY'
+            import json
+            from pathlib import Path
+
+            MIRROR = "https://edgeone.gh-proxy.org/"
+            src = json.loads(Path("release/altstore-source.json").read_text(encoding="utf-8"))
+            src["name"] = "VibeHelper (国内镜像加速)"
+            src["subtitle"] = "VibeHelper iOS 自动构建更新源 (EdgeOne 镜像加速)"
+            if src.get("iconURL") and src["iconURL"].startswith("https://") and not src["iconURL"].startswith(MIRROR):
+                src["iconURL"] = MIRROR + src["iconURL"]
+            for app in src.get("apps") or []:
+                u = app.get("iconURL") or ""
+                if u.startswith("https://") and not u.startswith(MIRROR):
+                    app["iconURL"] = MIRROR + u
+                for v in app.get("versions") or []:
+                    d = v.get("downloadURL") or ""
+                    if d.startswith("https://") and not d.startswith(MIRROR):
+                        v["downloadURL"] = MIRROR + d
+            Path("release/altstore-source-mirror.json").write_text(
+                json.dumps(src, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            PY
+            ls -lh release/vibehelper-client-ios.ipa release/manifest.json release/altstore-source.json release/altstore-source-mirror.json
           fi
 
       - name: Upload IPA Workflow Artifact
@@ -200,6 +223,7 @@ jobs:
             release/vibehelper-client-ios.ipa
             release/manifest.json
             release/altstore-source.json
+            release/altstore-source-mirror.json
           retention-days: 30
 
       - name: Publish IPA to ci-latest Release
@@ -218,6 +242,7 @@ jobs:
             release/vibehelper-client-ios.ipa \
             release/manifest.json \
             release/altstore-source.json \
+            release/altstore-source-mirror.json \
             --repo "${{ github.repository }}" \
             --clobber
 
