@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,6 +17,41 @@ import 'window_content_controller.dart';
 export 'chat_sheets.dart';
 export 'vibe_markdown_view.dart';
 
+class _JumpLatestState {
+  const _JumpLatestState({
+    this.visible = false,
+    this.unreadTurns = 0,
+    this.hasStreamingUpdate = false,
+  });
+
+  final bool visible;
+  final int unreadTurns;
+  final bool hasStreamingUpdate;
+
+  _JumpLatestState copyWith({
+    bool? visible,
+    int? unreadTurns,
+    bool? hasStreamingUpdate,
+  }) {
+    return _JumpLatestState(
+      visible: visible ?? this.visible,
+      unreadTurns: unreadTurns ?? this.unreadTurns,
+      hasStreamingUpdate: hasStreamingUpdate ?? this.hasStreamingUpdate,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is _JumpLatestState &&
+        other.visible == visible &&
+        other.unreadTurns == unreadTurns &&
+        other.hasStreamingUpdate == hasStreamingUpdate;
+  }
+
+  @override
+  int get hashCode => Object.hash(visible, unreadTurns, hasStreamingUpdate);
+}
+
 /// Native mobile-style AI conversation reader with:
 /// - Session / conversation switcher (Antigravity / WorkBuddy / Cursor / Claude Code / Codex)
 /// - Remote Model Selector pill & sheet (`vh:select_model:<name>` / `vh:model_menu`)
@@ -23,13 +59,14 @@ export 'vibe_markdown_view.dart';
 /// - Interactive multi-question cards (`ask_question`) with CDP or text-injection answer submission
 /// - Rich Markdown rendering adapting to Light ("灵光") and Dark geek palettes
 /// - Expandable/collapsible thinking, tool calls, and code diff cards
-class NativeChatView extends ConsumerWidget {
+class NativeChatView extends ConsumerStatefulWidget {
   const NativeChatView({
     super.key,
     required this.contentState,
     required this.connected,
     this.onPullDraftToInput,
     this.compactHeader = false,
+    this.scrollToLatestSignal,
   });
 
   final WindowContentState contentState;
@@ -40,16 +77,149 @@ class NativeChatView extends ConsumerWidget {
   /// and guidance chips because sessions live in the Drawer and actions live in `+`.
   final bool compactHeader;
 
+  /// Incrementing this listenable triggers a smooth jump to the latest message.
+  final ValueListenable<int>? scrollToLatestSignal;
+
+  @override
+  ConsumerState<NativeChatView> createState() => _NativeChatViewState();
+}
+
+class _NativeChatViewState extends ConsumerState<NativeChatView> {
+  static const double _showThresholdPx = 120.0;
+
+  final ScrollController _scrollCtrl = ScrollController();
+  final ValueNotifier<_JumpLatestState> _jumpState =
+      ValueNotifier<_JumpLatestState>(const _JumpLatestState());
+  String? _trackedSessionId;
+  int _trackedBlockCount = 0;
+  String _trackedLastBlockSig = '';
+
+  static String _lastBlockSignature(List<DialogBlockItem> blocks) {
+    if (blocks.isEmpty) return '';
+    final b = blocks.last;
+    return '${b.role}:${b.text.length}:${b.thinking.length}:${b.toolCalls.length}:${b.diffItems.length}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final content = widget.contentState.content;
+    final blocks = content?.dialogBlocks ?? const <DialogBlockItem>[];
+    _trackedSessionId =
+        content?.activeSessionId ?? widget.contentState.selectedSessionId;
+    _trackedBlockCount = blocks.length;
+    _trackedLastBlockSig = _lastBlockSignature(blocks);
+    _scrollCtrl.addListener(_onScroll);
+    widget.scrollToLatestSignal?.addListener(_onExternalScrollSignal);
+  }
+
+  @override
+  void didUpdateWidget(covariant NativeChatView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scrollToLatestSignal != widget.scrollToLatestSignal) {
+      oldWidget.scrollToLatestSignal?.removeListener(_onExternalScrollSignal);
+      widget.scrollToLatestSignal?.addListener(_onExternalScrollSignal);
+    }
+
+    final content = widget.contentState.content;
+    final blocks = content?.dialogBlocks ?? const <DialogBlockItem>[];
+    final newSid =
+        content?.activeSessionId ?? widget.contentState.selectedSessionId;
+    final newSig = _lastBlockSignature(blocks);
+
+    if (_trackedSessionId != null &&
+        newSid != null &&
+        newSid != _trackedSessionId) {
+      _jumpState.value = const _JumpLatestState(visible: false);
+      if (_scrollCtrl.hasClients && _scrollCtrl.offset > 0) {
+        _scrollCtrl.jumpTo(0.0);
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scrollCtrl.hasClients && _scrollCtrl.offset > 0) {
+          _scrollCtrl.jumpTo(0.0);
+        }
+      });
+    } else if (_scrollCtrl.hasClients &&
+        _scrollCtrl.offset > _showThresholdPx) {
+      final addedTurns =
+          blocks.length > _trackedBlockCount ? blocks.length - _trackedBlockCount : 0;
+      final streamChanged = addedTurns == 0 &&
+          blocks.isNotEmpty &&
+          newSig != _trackedLastBlockSig;
+      if (addedTurns > 0 || streamChanged) {
+        final cur = _jumpState.value;
+        _jumpState.value = cur.copyWith(
+          visible: true,
+          unreadTurns: cur.unreadTurns + addedTurns,
+          hasStreamingUpdate: cur.hasStreamingUpdate || streamChanged,
+        );
+      }
+    }
+
+    _trackedSessionId = newSid ?? _trackedSessionId;
+    _trackedBlockCount = blocks.length;
+    _trackedLastBlockSig = newSig;
+  }
+
+  void _onExternalScrollSignal() {
+    unawaited(scrollToLatest(haptic: false));
+  }
+
+  void _onScroll() {
+    if (!_scrollCtrl.hasClients) return;
+    final offset = _scrollCtrl.offset;
+    if (offset <= _showThresholdPx) {
+      if (_jumpState.value.visible ||
+          _jumpState.value.unreadTurns > 0 ||
+          _jumpState.value.hasStreamingUpdate) {
+        _jumpState.value = const _JumpLatestState(visible: false);
+      }
+    } else if (!_jumpState.value.visible) {
+      _jumpState.value = _jumpState.value.copyWith(visible: true);
+    }
+  }
+
+  Future<void> scrollToLatest({bool haptic = true}) async {
+    _jumpState.value = const _JumpLatestState(visible: false);
+    if (haptic) {
+      HapticFeedback.selectionClick();
+    }
+    if (!_scrollCtrl.hasClients) return;
+    if (_scrollCtrl.offset <= 1.0) {
+      _scrollCtrl.jumpTo(0.0);
+      return;
+    }
+    if (_scrollCtrl.offset > 1600.0) {
+      _scrollCtrl.jumpTo(480.0);
+    }
+    await _scrollCtrl.animateTo(
+      0.0,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+    if (mounted && _scrollCtrl.hasClients && _scrollCtrl.offset > 0.5) {
+      _scrollCtrl.jumpTo(0.0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollCtrl.removeListener(_onScroll);
+    widget.scrollToLatestSignal?.removeListener(_onExternalScrollSignal);
+    _scrollCtrl.dispose();
+    _jumpState.dispose();
+    super.dispose();
+  }
+
   Future<void> _sendQuickPrompt(
     BuildContext context,
-    WidgetRef ref,
     String text, {
     bool autoSend = true,
   }) async {
-    if (!connected) return;
+    if (!widget.connected) return;
     HapticFeedback.mediumImpact();
-    if (!autoSend && onPullDraftToInput != null) {
-      onPullDraftToInput!(text);
+    if (!autoSend && widget.onPullDraftToInput != null) {
+      widget.onPullDraftToInput!(text);
       return;
     }
     final winState = ref.read(windowControllerProvider);
@@ -64,14 +234,20 @@ class NativeChatView extends ConsumerWidget {
           autoEnter: true,
         );
     if (res != null && res.ok) {
+      unawaited(scrollToLatest(haptic: false));
       Future<void>.delayed(const Duration(milliseconds: 1200), () {
+        if (!mounted) return;
         unawaited(ref.read(windowContentProvider.notifier).fetchContent());
       });
     }
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
+    final contentState = widget.contentState;
+    final connected = widget.connected;
+    final compactHeader = widget.compactHeader;
+    final onPullDraftToInput = widget.onPullDraftToInput;
     final p = VibeTheme.paletteOf(context);
     final settings = ref.watch(settingsProvider);
     final wsUri = Uri.tryParse(settings.wsUrl.trim());
@@ -331,7 +507,7 @@ class NativeChatView extends ConsumerWidget {
                   label: '继续生成',
                   color: p.accent,
                   onTap: connected
-                      ? () => _sendQuickPrompt(context, ref, '继续')
+                      ? () => _sendQuickPrompt(context, '继续')
                       : null,
                 ),
                 _guidanceChip(
@@ -369,7 +545,7 @@ class NativeChatView extends ConsumerWidget {
                   icon: Icons.route_outlined,
                   label: '/plan 规划',
                   onTap: connected
-                      ? () => _sendQuickPrompt(context, ref, '/plan ',
+                      ? () => _sendQuickPrompt(context, '/plan ',
                           autoSend: false)
                       : null,
                 ),
@@ -378,7 +554,7 @@ class NativeChatView extends ConsumerWidget {
                   icon: Icons.rocket_launch_outlined,
                   label: '/boost 深度',
                   onTap: connected
-                      ? () => _sendQuickPrompt(context, ref, '/boost ',
+                      ? () => _sendQuickPrompt(context, '/boost ',
                           autoSend: false)
                       : null,
                 ),
@@ -387,7 +563,7 @@ class NativeChatView extends ConsumerWidget {
                   icon: Icons.compress_rounded,
                   label: '/compact 压缩',
                   onTap: connected
-                      ? () => _sendQuickPrompt(context, ref, '/compact')
+                      ? () => _sendQuickPrompt(context, '/compact')
                       : null,
                 ),
                 _guidanceChip(
@@ -395,7 +571,7 @@ class NativeChatView extends ConsumerWidget {
                   icon: Icons.flag_outlined,
                   label: '/goal 目标',
                   onTap: connected
-                      ? () => _sendQuickPrompt(context, ref, '/goal ',
+                      ? () => _sendQuickPrompt(context, '/goal ',
                           autoSend: false)
                       : null,
                 ),
@@ -404,7 +580,7 @@ class NativeChatView extends ConsumerWidget {
                   icon: Icons.quiz_outlined,
                   label: '/grill-me 追问',
                   onTap: connected
-                      ? () => _sendQuickPrompt(context, ref, '/grill-me ',
+                      ? () => _sendQuickPrompt(context, '/grill-me ',
                           autoSend: false)
                       : null,
                 ),
@@ -418,7 +594,7 @@ class NativeChatView extends ConsumerWidget {
           InkWell(
             borderRadius: BorderRadius.circular(11),
             onTap: onPullDraftToInput != null
-                ? () => onPullDraftToInput!(draftBox.text)
+                ? () => onPullDraftToInput(draftBox.text)
                 : null,
             child: Container(
               margin: const EdgeInsets.only(bottom: 7),
@@ -482,30 +658,41 @@ class NativeChatView extends ConsumerWidget {
                       ),
                     ),
                   )
-                : RefreshIndicator(
-                    onRefresh: () =>
-                        ref.read(windowContentProvider.notifier).fetchContent(),
-                    child: ListView.builder(
-                      reverse: true,
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compactHeader ? 6 : 10,
-                        vertical: 8,
+                : Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      RefreshIndicator(
+                        onRefresh: () =>
+                            ref.read(windowContentProvider.notifier).fetchContent(),
+                        child: ListView.builder(
+                          controller: _scrollCtrl,
+                          reverse: true,
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          padding: EdgeInsets.symmetric(
+                            horizontal: compactHeader ? 6 : 10,
+                            vertical: 8,
+                          ),
+                          itemCount: blocks.length,
+                          itemBuilder: (ctx, revIdx) {
+                            final block = blocks[blocks.length - 1 - revIdx];
+                            return ChatTurnCard(
+                              block: block,
+                              hostHttpBase: hostHttpBase,
+                              hostToken: hostToken,
+                              onRunCode: connected
+                                  ? (code) => _sendQuickPrompt(context, code,
+                                      autoSend: false)
+                                  : null,
+                            );
+                          },
+                        ),
                       ),
-                      itemCount: blocks.length,
-                      itemBuilder: (ctx, revIdx) {
-                        final block = blocks[blocks.length - 1 - revIdx];
-                        return ChatTurnCard(
-                          block: block,
-                          hostHttpBase: hostHttpBase,
-                          hostToken: hostToken,
-                          onRunCode: connected
-                              ? (code) => _sendQuickPrompt(context, ref, code,
-                                  autoSend: false)
-                              : null,
-                        );
-                      },
-                    ),
+                      Positioned(
+                        right: 12,
+                        bottom: 10,
+                        child: _buildJumpToLatestButton(p),
+                      ),
+                    ],
                   ),
           ),
         ),
@@ -705,6 +892,74 @@ class NativeChatView extends ConsumerWidget {
           ),
         const SizedBox(height: 4),
       ],
+    );
+  }
+
+  Widget _buildJumpToLatestButton(VibePalette p) {
+    return ValueListenableBuilder<_JumpLatestState>(
+      valueListenable: _jumpState,
+      builder: (context, st, _) {
+        final hasNew = st.unreadTurns > 0 || st.hasStreamingUpdate;
+        final label = st.unreadTurns > 0
+            ? '${st.unreadTurns} 条新消息'
+            : (st.hasStreamingUpdate ? '最新回复' : '最新消息');
+        final bg = hasNew ? p.accent : p.panel.withValues(alpha: 0.95);
+        final fg = hasNew ? Colors.white : p.text;
+        final iconColor = hasNew ? Colors.white : p.accent;
+        final borderColor = hasNew ? p.accent : p.border;
+
+        return IgnorePointer(
+          key: const ValueKey('vh_jump_latest_ignore'),
+          ignoring: !st.visible,
+          child: AnimatedSlide(
+            offset: st.visible ? Offset.zero : const Offset(0, 0.35),
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            child: AnimatedOpacity(
+              opacity: st.visible ? 1.0 : 0.0,
+              duration: const Duration(milliseconds: 160),
+              child: Material(
+                color: bg,
+                elevation: 4,
+                shadowColor: Colors.black.withValues(alpha: 0.25),
+                borderRadius: BorderRadius.circular(999),
+                child: InkWell(
+                  key: const ValueKey('vh_jump_latest_btn'),
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: st.visible ? () => unawaited(scrollToLatest()) : null,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 7),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: borderColor),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.keyboard_double_arrow_down_rounded,
+                          size: 16,
+                          color: iconColor,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: fg,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

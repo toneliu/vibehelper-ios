@@ -12,6 +12,7 @@ import 'package:vibehelper_client/features/mobile/offline_outbox.dart';
 import 'package:vibehelper_client/features/mobile/prompt_templates.dart';
 import 'package:vibehelper_client/features/mobile/queue_reconciler.dart';
 import 'package:vibehelper_client/features/mobile/screen_annotate_page.dart';
+import 'package:vibehelper_client/features/reader/native_chat_view.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
 import 'package:vibehelper_client/features/terminal/remote_terminal_view.dart';
 import 'package:vibehelper_client/features/terminal/terminal_helpers.dart';
@@ -549,6 +550,110 @@ void main() {
         now: t0.add(const Duration(milliseconds: 100)),
       );
       expect(q5, isEmpty);
+    });
+  });
+
+  group('NativeChatView jump to latest pill', () {
+    testWidgets(
+        'shows pill when scrolled up, counts new turns, and jumps to bottom on tap',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      tester.view.physicalSize = const Size(430, 840);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      List<DialogBlockItem> makeBlocks(int count) => List<DialogBlockItem>.generate(
+            count,
+            (i) => DialogBlockItem(
+              role: i.isEven ? 'user' : 'assistant',
+              text: 'Turn $i message body line 1\nTurn $i message body line 2',
+            ),
+          );
+
+      WindowContentState makeState(List<DialogBlockItem> blocks) =>
+          WindowContentState(
+            content: WindowContentMessage(
+              activeSessionId: 'antigravity:s1',
+              dialogBlocks: blocks,
+              totalBlockCount: blocks.length,
+            ),
+          );
+
+      final initialBlocks = makeBlocks(30);
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox.expand(
+                child: NativeChatView(
+                  contentState: makeState(initialBlocks),
+                  connected: true,
+                  compactHeader: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Turn 29'), findsOneWidget);
+      expect(
+        tester
+            .widget<IgnorePointer>(
+              find.byKey(const ValueKey('vh_jump_latest_ignore')),
+            )
+            .ignoring,
+        isTrue,
+      );
+
+      // Drag downward in reverse:true ListView to scroll up into older messages.
+      await tester.drag(find.byType(ListView), const Offset(0, 700));
+      await tester.pumpAndSettle();
+
+      expect(
+        tester
+            .widget<IgnorePointer>(
+              find.byKey(const ValueKey('vh_jump_latest_ignore')),
+            )
+            .ignoring,
+        isFalse,
+      );
+      expect(find.text('最新消息'), findsOneWidget);
+
+      // Receive a new message while scrolled up -> pill shows unread turn count.
+      final updatedBlocks = makeBlocks(31);
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox.expand(
+                child: NativeChatView(
+                  contentState: makeState(updatedBlocks),
+                  connected: true,
+                  compactHeader: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('1 条新消息'), findsOneWidget);
+
+      // Tap the floating pill -> returns to bottom and hides the pill.
+      await tester.tap(find.byKey(const ValueKey('vh_jump_latest_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Turn 30'), findsOneWidget);
+      expect(
+        tester
+            .widget<IgnorePointer>(
+              find.byKey(const ValueKey('vh_jump_latest_ignore')),
+            )
+            .ignoring,
+        isTrue,
+      );
     });
   });
 }

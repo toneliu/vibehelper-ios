@@ -103,6 +103,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   final ValueNotifier<TerminalOpenRequest?> _terminalOpenRequest =
       ValueNotifier<TerminalOpenRequest?>(null);
   int _terminalOpenSeq = 0;
+  final ValueNotifier<int> _chatScrollToLatest = ValueNotifier<int>(0);
   final Set<String> _stickyModifiers = <String>{};
   bool _screenImmersive = false;
   bool _screenLandscape = false;
@@ -646,6 +647,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     _inputCtrl.dispose();
     _trackpadCursor.dispose();
     _terminalOpenRequest.dispose();
+    _chatScrollToLatest.dispose();
     _inputFocus.dispose();
     _screenInputCtrl.dispose();
     _screenInputFocus.dispose();
@@ -799,6 +801,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           _applyingRemoteDraft = false;
         }
         if (mounted) {
+          _chatScrollToLatest.value++;
           setState(() => _showPlusMenu = false);
           HapticFeedback.lightImpact();
           _showTopNotice('当前离线，已加入待发队列（重连后自动发送）');
@@ -826,6 +829,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
       if (!mounted) return;
       if (res != null && res.ok) {
+        _chatScrollToLatest.value++;
         final contentBeforeSend = ref.read(windowContentProvider).content;
         final isWorking = contentBeforeSend?.agentStatus == 'working';
         _lastSyncedDraft = res.autoEnterSent ? '' : text;
@@ -2779,6 +2783,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       connected: connected,
                       compactHeader: true,
                       onPullDraftToInput: _insertDraft,
+                      scrollToLatestSignal: _chatScrollToLatest,
                     ),
             ),
           ),
