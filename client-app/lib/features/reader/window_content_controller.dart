@@ -380,9 +380,27 @@ class WindowContentController extends StateNotifier<WindowContentState> {
       ...base.dialogBlocks.sublist(0, msg.deltaFromIndex),
       ...msg.dialogBlocks,
     ];
-    final rebuiltFullText = msg.fullText.isNotEmpty
-        ? msg.fullText
-        : buildFullTextFromBlocks(mergedBlocks);
+    final String rebuiltFullText;
+    if (msg.fullText.isNotEmpty) {
+      rebuiltFullText = msg.fullText;
+    } else if (base.fullText.isNotEmpty &&
+        msg.deltaFromIndex == base.dialogBlocks.length) {
+      final deltaText = buildFullTextFromBlocks(msg.dialogBlocks);
+      if (deltaText.isEmpty) {
+        rebuiltFullText = base.fullText;
+      } else {
+        final combined = '${base.fullText}\n\n$deltaText';
+        if (combined.length <= 40000) {
+          rebuiltFullText = combined;
+        } else {
+          final tailLen = (40000 - 16).clamp(0, combined.length);
+          rebuiltFullText =
+              '...(前文已截断)...\n${combined.substring(combined.length - tailLen)}';
+        }
+      }
+    } else {
+      rebuiltFullText = buildFullTextFromBlocks(mergedBlocks);
+    }
     return WindowContentMessage(
       targetWindowId: msg.targetWindowId ?? base.targetWindowId,
       windowTitle: msg.windowTitle.isNotEmpty ? msg.windowTitle : base.windowTitle,
@@ -410,6 +428,9 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           : mergedBlocks.length,
       syncPrefixHash: msg.syncPrefixHash,
       syncLastHash: msg.syncLastHash,
+      sessionsHash: msg.sessionsHash.isNotEmpty
+          ? msg.sessionsHash
+          : base.sessionsHash,
       elapsedMs: msg.elapsedMs,
       note: msg.note,
       requestId: msg.requestId,
@@ -478,6 +499,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
             totalBlockCount: isDeletedActive ? 0 : resolved.totalBlockCount,
             syncPrefixHash: isDeletedActive ? '' : resolved.syncPrefixHash,
             syncLastHash: isDeletedActive ? '' : resolved.syncLastHash,
+            sessionsHash: resolved.sessionsHash,
             elapsedMs: resolved.elapsedMs,
             note: resolved.note,
             requestId: resolved.requestId,
@@ -796,6 +818,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           totalBlockCount: cur.totalBlockCount,
           syncPrefixHash: cur.syncPrefixHash,
           syncLastHash: cur.syncLastHash,
+          sessionsHash: cur.sessionsHash,
           elapsedMs: cur.elapsedMs,
           note: cur.note,
           requestId: cur.requestId,
@@ -875,6 +898,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           knownBlockCount: canUseDelta ? base.dialogBlocks.length : 0,
           knownPrefixHash: canUseDelta ? base.syncPrefixHash : '',
           knownLastHash: canUseDelta ? base.syncLastHash : '',
+          knownSessionsHash: canUseDelta ? base.sessionsHash : '',
         ),
         timeout: const Duration(seconds: 12),
       );

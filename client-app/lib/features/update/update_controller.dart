@@ -1187,6 +1187,25 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     return false;
   }
 
+  /// Restarts (or closes on Android fallback) the app process so a pending
+  /// Shorebird code-push patch takes effect immediately.
+  Future<void> restartToApplyPatch() async {
+    if (kIsWeb) return;
+    try {
+      final ok = await _channel.invokeMethod<bool>('restartApp');
+      if (ok == true) return;
+    } on MissingPluginException {
+      // Fall back to closing the Android process below.
+    } on PlatformException {
+      // Fall back to closing the Android process below.
+    }
+    if (Platform.isAndroid) {
+      await SystemNavigator.pop();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      exit(0);
+    }
+  }
+
   @override
   void dispose() {
     unawaited(_relayBridge.close());

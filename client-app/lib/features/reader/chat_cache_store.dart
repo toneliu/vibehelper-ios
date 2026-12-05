@@ -138,6 +138,7 @@ class ChatCacheStore {
             : parsed.dialogBlocks.length,
         syncPrefixHash: parsed.syncPrefixHash,
         syncLastHash: parsed.syncLastHash,
+        sessionsHash: parsed.sessionsHash,
         elapsedMs: parsed.elapsedMs,
         note: parsed.note,
       );
@@ -305,6 +306,7 @@ class ChatCacheStore {
         totalBlockCount: item.totalBlockCount,
         syncPrefixHash: item.syncPrefixHash,
         syncLastHash: item.syncLastHash,
+        sessionsHash: item.sessionsHash,
         elapsedMs: item.elapsedMs,
         note: item.note,
         requestId: item.requestId,

@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
+import 'git_changes_sheet.dart';
 
 const String _kSortPrefsKey = 'vh_files_sort_v1';
 const int _kMaxUploadBytes = 100 * 1024 * 1024;
@@ -1302,6 +1303,32 @@ class _RemoteFilesPageState extends State<RemoteFilesPage> {
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: p.text),
         ),
         actions: [
+          IconButton(
+            icon: Icon(Icons.difference_outlined, color: p.accent),
+            tooltip: 'Git 变更与 Diff',
+            onPressed: () => unawaited(
+              openGitChangesSheet(
+                context,
+                hostHttpBase: widget.hostHttpBase,
+                hostToken: widget.hostToken,
+                tlsCertSha256: widget.tlsCertSha256,
+                palette: p,
+                initialRepoPath: _cwd.isNotEmpty ? _cwd : widget.initialPath,
+                onSendDiffToAi: widget.onInsertPath == null
+                    ? null
+                    : (diffText) {
+                        widget.onInsertPath!(diffText);
+                        if (mounted && Navigator.of(context).canPop()) {
+                          Navigator.of(context).pop();
+                        }
+                      },
+              ).then((_) {
+                if (mounted && _cwd.isNotEmpty) {
+                  unawaited(_loadDir(_cwd));
+                }
+              }),
+            ),
+          ),
           IconButton(
             tooltip: '上传到当前目录',
             onPressed: (_busyAction || transferring || _cwd.isEmpty)

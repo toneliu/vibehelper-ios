@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -60,6 +61,73 @@ class DevPortEntry {
         'cmdline': cmdline,
         'is_common_web': isCommonWeb,
         'preview_path': previewPath,
+      };
+}
+
+/// Captured runtime/network error reported by the dev-proxy floating error capsule.
+class DevProxyCapturedError {
+  const DevProxyCapturedError({
+    this.id = '',
+    required this.port,
+    this.kind = 'error',
+    this.status,
+    required this.message,
+    this.url = '',
+    this.stack = '',
+    this.timestamp = '',
+  });
+
+  final String id;
+  final int port;
+  final String kind;
+  final int? status;
+  final String message;
+  final String url;
+  final String stack;
+  final String timestamp;
+
+  String get kindStatusLabel =>
+      (status != null && status! > 0) ? '[$kind/$status]' : '[$kind]';
+
+  factory DevProxyCapturedError.fromJson(Map<String, dynamic> json) {
+    final rawTs = json['timestamp'] ?? json['ts'] ?? json['time'] ?? json['created_at'];
+    final tsStr = rawTs == null ? '' : '$rawTs';
+    return DevProxyCapturedError(
+      id: (json['id'] as String?) ?? (json['error_id'] as String?) ?? '',
+      port: (json['port'] as num?)?.toInt() ?? 0,
+      kind: (json['kind'] as String?) ??
+          (json['type'] as String?) ??
+          'error',
+      status: (json['status'] as num?)?.toInt() ??
+          (json['status_code'] as num?)?.toInt() ??
+          (json['http_status'] as num?)?.toInt(),
+      message: (json['message'] as String?) ??
+          (json['msg'] as String?) ??
+          (json['error'] as String?) ??
+          (json['detail'] as String?) ??
+          '',
+      url: (json['req_url'] as String?) ??
+          (json['url'] as String?) ??
+          (json['page_url'] as String?) ??
+          (json['request_url'] as String?) ??
+          (json['source'] as String?) ??
+          '',
+      stack: (json['stack'] as String?) ??
+          (json['traceback'] as String?) ??
+          '',
+      timestamp: tsStr,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        if (id.isNotEmpty) 'id': id,
+        'port': port,
+        'kind': kind,
+        if (status != null) 'status': status,
+        'message': message,
+        if (url.isNotEmpty) 'url': url,
+        if (stack.isNotEmpty) 'stack': stack,
+        if (timestamp.isNotEmpty) 'timestamp': timestamp,
       };
 }
 
@@ -164,6 +232,162 @@ Future<List<DevPortEntry>> fetchDevPorts({
         .map((m) => DevPortEntry.fromJson(Map<String, dynamic>.from(m)))
         .where((e) => e.port > 0)
         .toList();
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Uri? _buildDevApiUri(
+  String hostHttpBase,
+  String apiPath, [
+  Map<String, String>? query,
+]) {
+  final base = hostHttpBase.trim();
+  if (base.isEmpty) return null;
+  final parsedBase = Uri.tryParse(base);
+  if (parsedBase == null || !parsedBase.hasScheme || parsedBase.host.isEmpty) {
+    return null;
+  }
+  final basePath = parsedBase.path.endsWith('/')
+      ? parsedBase.path.substring(0, parsedBase.path.length - 1)
+      : parsedBase.path;
+  final cleanPath = apiPath.startsWith('/') ? apiPath : '/$apiPath';
+  return parsedBase.replace(
+    path: '$basePath$cleanPath',
+    queryParameters: (query == null || query.isEmpty) ? null : query,
+  );
+}
+
+/// Fetches captured runtime/network errors from `GET /api/dev-proxy-errors`.
+Future<List<DevProxyCapturedError>> fetchDevProxyErrors({
+  required String hostHttpBase,
+  required String hostToken,
+  String tlsCertSha256 = '',
+  int? port,
+}) async {
+  final uri = _buildDevApiUri(
+    hostHttpBase,
+    '/api/dev-proxy-errors',
+    port != null ? {'port': '$port'} : null,
+  );
+  if (uri == null) return const [];
+
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: tlsCertSha256,
+    connectionTimeout: const Duration(seconds: 4),
+  );
+  try {
+    final req = await client.getUrl(uri);
+    applyAuthHeaders(req, hostToken);
+    final resp = await req.close().timeout(const Duration(seconds: 6));
+    final body = await utf8.decoder.bind(resp).join();
+    final decoded = jsonDecode(body);
+    if (resp.statusCode != 200) {
+      final msg = decoded is Map ? (decoded['message'] as String?) : null;
+      throw StateError(msg ?? 'HTTP ${resp.statusCode}');
+    }
+    List rawList = const [];
+    if (decoded is List) {
+      rawList = decoded;
+    } else if (decoded is Map) {
+      if (decoded['ok'] == false) {
+        throw StateError((decoded['message'] as String?) ?? '获取代理报错失败');
+      }
+      final dataMap = decoded['data'] is Map ? decoded['data'] as Map : null;
+      final candidate = decoded['errors'] ??
+          decoded['items'] ??
+          dataMap?['errors'] ??
+          dataMap?['items'] ??
+          decoded['data'];
+      if (candidate is List) {
+        rawList = candidate;
+      }
+    }
+    return rawList
+        .whereType<Map>()
+        .map((m) => DevProxyCapturedError.fromJson(Map<String, dynamic>.from(m)))
+        .toList();
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Clears captured dev-proxy errors via `POST /api/dev-proxy-errors/clear`.
+Future<void> clearDevProxyErrors({
+  required String hostHttpBase,
+  required String hostToken,
+  String tlsCertSha256 = '',
+  int? port,
+}) async {
+  final uri = _buildDevApiUri(hostHttpBase, '/api/dev-proxy-errors/clear');
+  if (uri == null) {
+    throw StateError('宿主机地址无效');
+  }
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: tlsCertSha256,
+    connectionTimeout: const Duration(seconds: 4),
+  );
+  try {
+    final req = await client.postUrl(uri);
+    applyAuthHeaders(req, hostToken);
+    req.headers.contentType = ContentType.json;
+    final payload = <String, dynamic>{
+      if (port != null) 'port': port,
+    };
+    final bytes = utf8.encode(jsonEncode(payload));
+    req.contentLength = bytes.length;
+    req.add(bytes);
+    final resp = await req.close().timeout(const Duration(seconds: 6));
+    final body = await utf8.decoder.bind(resp).join();
+    final decoded = jsonDecode(body);
+    if (resp.statusCode != 200 || (decoded is Map && decoded['ok'] == false)) {
+      final msg = decoded is Map ? (decoded['message'] as String?) : null;
+      throw StateError(msg ?? '清空报错失败 (HTTP ${resp.statusCode})');
+    }
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Sends captured errors for [port] to the AI assistant via `POST /api/dev-proxy-report/{port}`.
+Future<String> sendDevProxyErrorsToAi({
+  required String hostHttpBase,
+  required String hostToken,
+  String tlsCertSha256 = '',
+  required int port,
+  String? note,
+}) async {
+  final uri = _buildDevApiUri(hostHttpBase, '/api/dev-proxy-report/$port');
+  if (uri == null) {
+    throw StateError('宿主机地址无效');
+  }
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: tlsCertSha256,
+    connectionTimeout: const Duration(seconds: 4),
+  );
+  try {
+    final req = await client.postUrl(uri);
+    applyAuthHeaders(req, hostToken);
+    req.headers.contentType = ContentType.json;
+    final payload = <String, dynamic>{
+      'action': 'send_to_ai',
+      if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+    };
+    final bytes = utf8.encode(jsonEncode(payload));
+    req.contentLength = bytes.length;
+    req.add(bytes);
+    final resp = await req.close().timeout(const Duration(seconds: 10));
+    final body = await utf8.decoder.bind(resp).join();
+    final decoded = jsonDecode(body);
+    if (resp.statusCode != 200 || (decoded is Map && decoded['ok'] == false)) {
+      final msg = decoded is Map ? (decoded['message'] as String?) : null;
+      throw StateError(msg ?? '发送报错给 AI 失败 (HTTP ${resp.statusCode})');
+    }
+    if (decoded is Map) {
+      final msg = (decoded['message'] as String?)?.trim() ?? '';
+      if (msg.isNotEmpty) return msg;
+    }
+    return '已将 :$port 捕获的报错发送给 AI 修复';
   } finally {
     client.close(force: true);
   }
@@ -484,7 +708,10 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
   final TextEditingController _pathCtrl = TextEditingController(text: '/');
 
   List<DevPortEntry> _ports = const [];
+  Map<int, List<DevProxyCapturedError>> _errorsByPort = const {};
+  final Set<int> _expandedErrorPorts = <int>{};
   bool _loading = false;
+  bool _busyErrorAction = false;
   String? _error;
 
   @override
@@ -501,6 +728,28 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
     super.dispose();
   }
 
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          duration: const Duration(milliseconds: 1800),
+        ),
+      );
+  }
+
+  Map<int, List<DevProxyCapturedError>> _groupErrors(
+    List<DevProxyCapturedError> errors,
+  ) {
+    final grouped = <int, List<DevProxyCapturedError>>{};
+    for (final err in errors) {
+      grouped.putIfAbsent(err.port, () => <DevProxyCapturedError>[]).add(err);
+    }
+    return grouped;
+  }
+
   Future<void> _refresh() async {
     if (_loading) return;
     setState(() {
@@ -508,14 +757,24 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
       _error = null;
     });
     try {
-      final list = await fetchDevPorts(
+      final portsFuture = fetchDevPorts(
         hostHttpBase: widget.hostHttpBase,
         hostToken: widget.hostToken,
         tlsCertSha256: widget.tlsCertSha256,
       );
+      final errorsFuture = fetchDevProxyErrors(
+        hostHttpBase: widget.hostHttpBase,
+        hostToken: widget.hostToken,
+        tlsCertSha256: widget.tlsCertSha256,
+      ).catchError((_) => const <DevProxyCapturedError>[]);
+
+      final results = await Future.wait<dynamic>([portsFuture, errorsFuture]);
       if (!mounted) return;
+      final list = results[0] as List<DevPortEntry>;
+      final errors = results[1] as List<DevProxyCapturedError>;
       setState(() {
         _ports = list;
+        _errorsByPort = _groupErrors(errors);
         _loading = false;
       });
     } catch (e) {
@@ -525,6 +784,298 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
         _loading = false;
       });
     }
+  }
+
+  Future<void> _clearErrors({int? port}) async {
+    if (_busyErrorAction) return;
+    setState(() => _busyErrorAction = true);
+    try {
+      await clearDevProxyErrors(
+        hostHttpBase: widget.hostHttpBase,
+        hostToken: widget.hostToken,
+        tlsCertSha256: widget.tlsCertSha256,
+        port: port,
+      );
+      if (!mounted) return;
+      setState(() {
+        if (port == null) {
+          _errorsByPort = const {};
+          _expandedErrorPorts.clear();
+        } else {
+          final next = Map<int, List<DevProxyCapturedError>>.from(_errorsByPort);
+          next.remove(port);
+          _errorsByPort = next;
+          _expandedErrorPorts.remove(port);
+        }
+      });
+      _snack(port == null ? '已清空全部代理报错' : '已清空 :$port 的报错');
+    } catch (e) {
+      _snack('清空报错失败: $e');
+    } finally {
+      if (mounted) setState(() => _busyErrorAction = false);
+    }
+  }
+
+  Future<void> _sendErrorsToAi(int port) async {
+    if (_busyErrorAction) return;
+    setState(() => _busyErrorAction = true);
+    try {
+      final msg = await sendDevProxyErrorsToAi(
+        hostHttpBase: widget.hostHttpBase,
+        hostToken: widget.hostToken,
+        tlsCertSha256: widget.tlsCertSha256,
+        port: port,
+      );
+      if (!mounted) return;
+      _snack(msg);
+    } catch (e) {
+      _snack('发送报错给 AI 失败: $e');
+    } finally {
+      if (mounted) setState(() => _busyErrorAction = false);
+    }
+  }
+
+  Widget _buildErrorsSummaryBanner(
+    VibePalette p,
+    int totalErrors,
+    List<int> errorPorts,
+  ) {
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: p.danger.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: p.danger.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.error_outline_rounded, size: 17, color: p.danger),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '网页错误监视器 · 捕获 $totalErrors 条报错',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: p.danger,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '涉及端口: ${errorPorts.map((pt) => ':$pt').join('、')}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: p.text,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (errorPorts.length == 1)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: '一键发给 AI 修复',
+              onPressed: _busyErrorAction
+                  ? null
+                  : () => unawaited(_sendErrorsToAi(errorPorts.first)),
+              icon: Icon(Icons.send_rounded, size: 16, color: p.accent),
+            ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '清空全部报错',
+            onPressed: _busyErrorAction ? null : () => unawaited(_clearErrors()),
+            icon: Icon(Icons.delete_outline_rounded, size: 17, color: p.danger),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPortErrorSection(
+    VibePalette p,
+    int port,
+    List<DevProxyCapturedError> portErrors,
+  ) {
+    final expanded = _expandedErrorPorts.contains(port);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 6),
+        InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () {
+            setState(() {
+              if (expanded) {
+                _expandedErrorPorts.remove(port);
+              } else {
+                _expandedErrorPorts.add(port);
+              }
+            });
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+            decoration: BoxDecoration(
+              color: p.danger.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: p.danger.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.error_outline_rounded, size: 14, color: p.danger),
+                const SizedBox(width: 5),
+                Text(
+                  '${portErrors.length} 条报错',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: p.danger,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${portErrors.first.kindStatusLabel} ${portErrors.first.message}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: p.text),
+                  ),
+                ),
+                Icon(
+                  expanded
+                      ? Icons.expand_less_rounded
+                      : Icons.expand_more_rounded,
+                  size: 16,
+                  color: p.danger,
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (expanded) ...[
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: p.bg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (var idx = 0; idx < portErrors.length; idx++) ...[
+                  if (idx > 0) Divider(height: 10, color: p.border),
+                  _buildSingleErrorRow(p, portErrors[idx]),
+                ],
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        onPressed: _busyErrorAction
+                            ? null
+                            : () => unawaited(_sendErrorsToAi(port)),
+                        icon: const Icon(Icons.send_rounded, size: 14),
+                        label: const Text(
+                          '一键发给 AI 修复',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    OutlinedButton.icon(
+                      onPressed: _busyErrorAction
+                          ? null
+                          : () => unawaited(_clearErrors(port: port)),
+                      icon: Icon(
+                        Icons.delete_outline_rounded,
+                        size: 14,
+                        color: p.danger,
+                      ),
+                      label: Text(
+                        '清空报错',
+                        style: TextStyle(fontSize: 11.5, color: p.danger),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        side: BorderSide(
+                          color: p.danger.withValues(alpha: 0.45),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildSingleErrorRow(VibePalette p, DevProxyCapturedError err) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: p.danger.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                err.kindStatusLabel,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w700,
+                  color: p.danger,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                err.message.isNotEmpty ? err.message : '(无报错描述)',
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: p.text,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (err.url.isNotEmpty) ...[
+          const SizedBox(height: 3),
+          Text(
+            err.url,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontFamily: 'monospace',
+              color: p.muted,
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   Uri? _buildManualUri() {
@@ -543,12 +1094,17 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
   Widget build(BuildContext context) {
     final p = widget.palette;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final totalErrors = _errorsByPort.values.fold<int>(0, (s, l) => s + l.length);
+    final errorPorts = _errorsByPort.keys.toList()..sort();
+    final portSet = _ports.map((e) => e.port).toSet();
+    final orphanErrorPorts =
+        errorPorts.where((pt) => !portSet.contains(pt)).toList();
 
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.only(bottom: bottomInset),
         child: SizedBox(
-          height: MediaQuery.of(context).size.height * 0.78,
+          height: MediaQuery.of(context).size.height * 0.82,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
             child: Column(
@@ -559,13 +1115,23 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                     Icon(Icons.public_rounded, size: 19, color: p.accent),
                     const SizedBox(width: 7),
                     Expanded(
-                      child: Text(
-                        '宿主机开发端口预览',
-                        style: TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w700,
-                          color: p.text,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '宿主机开发端口预览',
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: p.text,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '代理网页自动注入悬浮报错捕获胶囊，可查看异常并一键发给 AI 修复',
+                            style: TextStyle(fontSize: 11, color: p.muted),
+                          ),
+                        ],
                       ),
                     ),
                     IconButton(
@@ -581,6 +1147,8 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                     ),
                   ],
                 ),
+                if (totalErrors > 0)
+                  _buildErrorsSummaryBanner(p, totalErrors, errorPorts),
                 const SizedBox(height: 8),
                 Container(
                   padding: const EdgeInsets.all(10),
@@ -714,7 +1282,7 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                   ),
                 const SizedBox(height: 10),
                 Expanded(
-                  child: _ports.isEmpty
+                  child: (_ports.isEmpty && orphanErrorPorts.isEmpty)
                       ? Center(
                           child: Text(
                             _loading ? '正在扫描宿主机监听端口…' : '暂无发现的监听端口',
@@ -722,11 +1290,76 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                           ),
                         )
                       : ListView.separated(
-                          itemCount: _ports.length,
+                          itemCount: _ports.length + orphanErrorPorts.length,
                           separatorBuilder: (_, __) =>
                               const SizedBox(height: 8),
                           itemBuilder: (ctx, i) {
+                            if (i >= _ports.length) {
+                              final orphanPort =
+                                  orphanErrorPorts[i - _ports.length];
+                              final orphanErrors =
+                                  _errorsByPort[orphanPort] ?? const [];
+                              return Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: p.panelAlt,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: p.danger.withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: p.bg,
+                                            borderRadius:
+                                                BorderRadius.circular(6),
+                                            border: Border.all(color: p.border),
+                                          ),
+                                          child: Text(
+                                            ':$orphanPort',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontFamily: 'monospace',
+                                              fontWeight: FontWeight.w700,
+                                              color: p.text,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            '已捕获报错的代理端口（未在当前扫描列表）',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: p.muted,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (orphanErrors.isNotEmpty)
+                                      _buildPortErrorSection(
+                                        p,
+                                        orphanPort,
+                                        orphanErrors,
+                                      ),
+                                  ],
+                                ),
+                              );
+                            }
                             final entry = _ports[i];
+                            final portErrors =
+                                _errorsByPort[entry.port] ?? const [];
                             final uri = buildDevProxyPreviewUri(
                               hostHttpBase: widget.hostHttpBase,
                               hostToken: widget.hostToken,
@@ -739,9 +1372,11 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                                 color: p.panelAlt,
                                 borderRadius: BorderRadius.circular(12),
                                 border: Border.all(
-                                  color: entry.isCommonWeb
-                                      ? p.accent.withValues(alpha: 0.45)
-                                      : p.border,
+                                  color: portErrors.isNotEmpty
+                                      ? p.danger.withValues(alpha: 0.5)
+                                      : (entry.isCommonWeb
+                                          ? p.accent.withValues(alpha: 0.45)
+                                          : p.border),
                                 ),
                               ),
                               child: Column(
@@ -814,6 +1449,12 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                                       ),
                                     ),
                                   ],
+                                  if (portErrors.isNotEmpty)
+                                    _buildPortErrorSection(
+                                      p,
+                                      entry.port,
+                                      portErrors,
+                                    ),
                                   const SizedBox(height: 8),
                                   Row(
                                     children: [

@@ -12,9 +12,12 @@ import '../connection/connection_controller.dart';
 import '../windows/window_controller.dart';
 import 'chat_sheets.dart';
 import 'chat_turn_widgets.dart';
+import 'code_file_preview_sheet.dart';
+import 'multi_window_agent_bar.dart';
 import 'window_content_controller.dart';
 
 export 'chat_sheets.dart';
+export 'code_file_preview_sheet.dart';
 export 'vibe_markdown_view.dart';
 
 class _JumpLatestState {
@@ -65,6 +68,7 @@ class NativeChatView extends ConsumerStatefulWidget {
     required this.contentState,
     required this.connected,
     this.onPullDraftToInput,
+    this.onQuoteToChat,
     this.compactHeader = false,
     this.scrollToLatestSignal,
   });
@@ -72,6 +76,7 @@ class NativeChatView extends ConsumerStatefulWidget {
   final WindowContentState contentState;
   final bool connected;
   final ValueChanged<String>? onPullDraftToInput;
+  final ValueChanged<String>? onQuoteToChat;
 
   /// When `true` (e.g. inside MobileVibePage), hides the top session/model bar
   /// and guidance chips because sessions live in the Drawer and actions live in `+`.
@@ -90,6 +95,14 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
   final ScrollController _scrollCtrl = ScrollController();
   final ValueNotifier<_JumpLatestState> _jumpState =
       ValueNotifier<_JumpLatestState>(const _JumpLatestState());
+  final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
+  final Map<int, GlobalKey> _turnKeys = <int, GlobalKey>{};
+
+  bool _searchOpen = false;
+  String _searchQuery = '';
+  int _activeMatchCursor = 0;
+
   String? _trackedSessionId;
   int _trackedBlockCount = 0;
   String _trackedLastBlockSig = '';
@@ -130,6 +143,8 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
     if (_trackedSessionId != null &&
         newSid != null &&
         newSid != _trackedSessionId) {
+      _turnKeys.clear();
+      _activeMatchCursor = 0;
       _jumpState.value = const _JumpLatestState(visible: false);
       if (_scrollCtrl.hasClients && _scrollCtrl.offset > 0) {
         _scrollCtrl.jumpTo(0.0);
@@ -156,9 +171,179 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
       }
     }
 
+    if (blocks.length < _turnKeys.length) {
+      _turnKeys.removeWhere((idx, _) => idx >= blocks.length);
+    }
+
     _trackedSessionId = newSid ?? _trackedSessionId;
     _trackedBlockCount = blocks.length;
     _trackedLastBlockSig = newSig;
+  }
+
+  GlobalKey _keyForBlock(int index) {
+    return _turnKeys.putIfAbsent(index, GlobalKey.new);
+  }
+
+  List<int> _computeMatchedIndices(List<DialogBlockItem> blocks) {
+    final q = _searchQuery.trim().toLowerCase();
+    if (q.isEmpty || blocks.isEmpty) return const [];
+    final out = <int>[];
+    for (int i = 0; i < blocks.length; i++) {
+      final b = blocks[i];
+      if (b.text.toLowerCase().contains(q) ||
+          b.thinking.toLowerCase().contains(q)) {
+        out.add(i);
+      }
+    }
+    return out;
+  }
+
+  void _toggleSearch() {
+    HapticFeedback.selectionClick();
+    if (_searchOpen) {
+      _closeSearch();
+    } else {
+      setState(() => _searchOpen = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocus.requestFocus();
+      });
+    }
+  }
+
+  void _closeSearch() {
+    setState(() {
+      _searchOpen = false;
+      _searchQuery = '';
+      _activeMatchCursor = 0;
+      _searchCtrl.clear();
+    });
+    _searchFocus.unfocus();
+  }
+
+  void _onSearchQueryChanged(String value, List<DialogBlockItem> blocks) {
+    setState(() {
+      _searchQuery = value;
+      final matches = _computeMatchedIndices(blocks);
+      _activeMatchCursor = matches.isEmpty ? 0 : (matches.length - 1);
+    });
+    final matches = _computeMatchedIndices(blocks);
+    if (matches.isNotEmpty) {
+      _jumpToBlockIndex(matches[_activeMatchCursor], blocks.length);
+    }
+  }
+
+  void _stepSearchMatch(int delta, List<DialogBlockItem> blocks) {
+    final matches = _computeMatchedIndices(blocks);
+    if (matches.isEmpty) return;
+    HapticFeedback.selectionClick();
+    final nextCursor =
+        (_activeMatchCursor + delta + matches.length) % matches.length;
+    setState(() => _activeMatchCursor = nextCursor);
+    _jumpToBlockIndex(matches[nextCursor], blocks.length);
+  }
+
+  void _jumpToBlockIndex(int targetBlockIdx, int totalBlocks) {
+    if (totalBlocks <= 0 || targetBlockIdx < 0 || targetBlockIdx >= totalBlocks) {
+      return;
+    }
+    final existingCtx = _turnKeys[targetBlockIdx]?.currentContext;
+    if (existingCtx != null) {
+      unawaited(
+        Scrollable.ensureVisible(
+          existingCtx,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          alignment: 0.35,
+        ),
+      );
+      return;
+    }
+
+    if (_scrollCtrl.hasClients) {
+      final maxExt = _scrollCtrl.position.maxScrollExtent;
+      final fraction = totalBlocks <= 1
+          ? 0.0
+          : (totalBlocks - 1 - targetBlockIdx) / (totalBlocks - 1);
+      _scrollCtrl.jumpTo((maxExt * fraction).clamp(0.0, maxExt));
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _turnKeys[targetBlockIdx]?.currentContext;
+      if (ctx != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            ctx,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+            alignment: 0.35,
+          ),
+        );
+        return;
+      }
+      if (_scrollCtrl.hasClients) {
+        final maxExt2 = _scrollCtrl.position.maxScrollExtent;
+        final frac2 = totalBlocks <= 1
+            ? 0.0
+            : (totalBlocks - 1 - targetBlockIdx) / (totalBlocks - 1);
+        _scrollCtrl.jumpTo((maxExt2 * frac2).clamp(0.0, maxExt2));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final ctx2 = _turnKeys[targetBlockIdx]?.currentContext;
+          if (ctx2 != null) {
+            unawaited(
+              Scrollable.ensureVisible(
+                ctx2,
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                alignment: 0.35,
+              ),
+            );
+          }
+        });
+      }
+    });
+  }
+
+  void _openFilePreview(
+    BuildContext context, {
+    required String hostHttpBase,
+    required String hostToken,
+    required String tlsCertSha256,
+    required String rawTarget,
+    String? baseDir,
+  }) {
+    final parsed = parseFileLinkTarget(rawTarget);
+    if (parsed.path.isEmpty) return;
+    unawaited(
+      openCodeFilePreviewSheet(
+        context,
+        hostHttpBase: hostHttpBase,
+        hostToken: hostToken,
+        tlsCertSha256: tlsCertSha256,
+        rawPath: parsed.path,
+        baseDir: baseDir,
+        startLine: parsed.startLine,
+        endLine: parsed.endLine,
+        onQuoteToChat: (quote) {
+          if (widget.onQuoteToChat != null) {
+            widget.onQuoteToChat!(quote);
+          } else if (widget.onPullDraftToInput != null) {
+            widget.onPullDraftToInput!(quote);
+          } else {
+            Clipboard.setData(ClipboardData(text: quote));
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('已复制引用内容到剪贴板'),
+                  duration: Duration(milliseconds: 1200),
+                ),
+              );
+            }
+          }
+        },
+      ),
+    );
   }
 
   void _onExternalScrollSignal() {
@@ -208,6 +393,8 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
     widget.scrollToLatestSignal?.removeListener(_onExternalScrollSignal);
     _scrollCtrl.dispose();
     _jumpState.dispose();
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -295,10 +482,19 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
     final showPendingQuestions = connected &&
         pendingQuestions.isNotEmpty &&
         pendingSig != contentState.dismissedQuestionsSignature;
+    final matchedBlockIndices =
+        _searchOpen ? _computeMatchedIndices(blocks) : const <int>[];
+    final clampedMatchCursor = matchedBlockIndices.isEmpty
+        ? 0
+        : _activeMatchCursor.clamp(0, matchedBlockIndices.length - 1);
+    final activeMatchBlockIdx = matchedBlockIndices.isEmpty
+        ? -1
+        : matchedBlockIndices[clampedMatchCursor];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (connected) const MultiWindowAgentBar(),
         if (!compactHeader) ...[
           // 1. Session Switcher, Model Selector Pill & Quick Agent Action Buttons
           Container(
@@ -460,6 +656,14 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                     },
                   ),
                 ],
+                const SizedBox(width: 4),
+                _actionIconBtn(
+                  p: p,
+                  icon: Icons.search_rounded,
+                  tooltip: '搜索会话内容',
+                  color: _searchOpen ? p.accent : null,
+                  onTap: blocks.isNotEmpty ? _toggleSearch : null,
+                ),
               ],
             ),
           ),
@@ -630,6 +834,95 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
             ),
           ),
 
+        // 2b. In-Chat Search Bar
+        if (_searchOpen)
+          Container(
+            margin: const EdgeInsets.only(bottom: 7),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            decoration: BoxDecoration(
+              color: p.panel,
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: p.accent.withValues(alpha: 0.45)),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.search_rounded, size: 16, color: p.accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: TextField(
+                    controller: _searchCtrl,
+                    focusNode: _searchFocus,
+                    onChanged: (v) => _onSearchQueryChanged(v, blocks),
+                    onSubmitted: (_) => _stepSearchMatch(-1, blocks),
+                    style: TextStyle(fontSize: 12.5, color: p.text),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      filled: false,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                      hintText: '搜索当前会话内容...',
+                      hintStyle: TextStyle(fontSize: 12, color: p.muted),
+                    ),
+                  ),
+                ),
+                if (_searchQuery.trim().isNotEmpty) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Text(
+                      matchedBlockIndices.isEmpty
+                          ? '0 / 0'
+                          : '${clampedMatchCursor + 1} / ${matchedBlockIndices.length}',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        fontFamily: 'monospace',
+                        color: matchedBlockIndices.isEmpty ? p.warning : p.accent,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: matchedBlockIndices.isEmpty
+                        ? null
+                        : () => _stepSearchMatch(-1, blocks),
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.keyboard_arrow_up_rounded,
+                        size: 18,
+                        color: matchedBlockIndices.isEmpty ? p.muted : p.text,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: matchedBlockIndices.isEmpty
+                        ? null
+                        : () => _stepSearchMatch(1, blocks),
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 18,
+                        color: matchedBlockIndices.isEmpty ? p.muted : p.text,
+                      ),
+                    ),
+                  ),
+                ],
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: _closeSearch,
+                  child: Padding(
+                    padding: const EdgeInsets.all(3),
+                    child: Icon(Icons.clear_rounded, size: 17, color: p.muted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
         // 3. Native Chat Message Stream
         Expanded(
           child: Container(
@@ -674,11 +967,28 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                           ),
                           itemCount: blocks.length,
                           itemBuilder: (ctx, revIdx) {
-                            final block = blocks[blocks.length - 1 - revIdx];
+                            final blockIdx = blocks.length - 1 - revIdx;
+                            final block = blocks[blockIdx];
                             return ChatTurnCard(
+                              key: _keyForBlock(blockIdx),
                               block: block,
                               hostHttpBase: hostHttpBase,
                               hostToken: hostToken,
+                              highlightQuery:
+                                  _searchOpen ? _searchQuery.trim() : '',
+                              isActiveSearchMatch:
+                                  activeMatchBlockIdx == blockIdx,
+                              onTapFileLink: hostHttpBase.isNotEmpty
+                                  ? (rawTarget) => _openFilePreview(
+                                        context,
+                                        hostHttpBase: hostHttpBase,
+                                        hostToken: hostToken,
+                                        tlsCertSha256:
+                                            settings.activeHost.tlsCertSha256,
+                                        rawTarget: rawTarget,
+                                        baseDir: activeSession?.projectPath,
+                                      )
+                                  : null,
                               onRunCode: connected
                                   ? (code) => _sendQuickPrompt(context, code,
                                       autoSend: false)
@@ -687,6 +997,32 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                           },
                         ),
                       ),
+                      if (compactHeader && !_searchOpen)
+                        Positioned(
+                          right: 10,
+                          top: 6,
+                          child: Material(
+                            color: p.panel.withValues(alpha: 0.88),
+                            shape: const CircleBorder(),
+                            elevation: 2,
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: _toggleSearch,
+                              child: Container(
+                                padding: const EdgeInsets.all(7),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: p.border),
+                                ),
+                                child: Icon(
+                                  Icons.search_rounded,
+                                  size: 16,
+                                  color: p.muted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       Positioned(
                         right: 12,
                         bottom: 10,

@@ -1,13 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/app_settings.dart';
@@ -15,7 +13,6 @@ import '../../core/overlay_notifier.dart';
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
 import '../../core/vibe_socket_client.dart';
-import '../../core/zoomable_viewport.dart';
 import '../../protocol/messages.dart';
 import '../connection/connection_controller.dart';
 import '../connection/host_pair_dialog.dart';
@@ -30,9 +27,12 @@ import '../windows/window_controller.dart';
 import '../windows/window_selector_panel.dart';
 import 'access_log_sheet.dart';
 import 'dev_ports_sheet.dart';
+import 'git_changes_sheet.dart';
 import 'ide_account_sheet.dart';
+import 'mobile_composer_widgets.dart';
 import 'mobile_host_tab.dart';
 import 'mobile_mine_tab.dart';
+import 'mobile_screen_tab.dart';
 import 'mobile_session_drawer.dart';
 import 'offline_outbox.dart';
 import 'prompt_templates.dart';
@@ -48,18 +48,6 @@ import 'screen_annotate_page.dart';
 /// - 2 (`终端`): Interactive remote PTY / PowerShell command execution over `/ws/terminal`
 /// - 3 (`主机`): Multi-Host live health dashboard, AI IDE CDP launcher/switcher, target window picker
 /// - 4 (`我的`): Light/Dark theme switch, voice & paste preferences, app metadata
-class _PendingAttachment {
-  const _PendingAttachment({
-    required this.localPath,
-    required this.filename,
-    required this.kind,
-  });
-
-  final String localPath;
-  final String filename;
-  final String kind;
-}
-
 class MobileVibePage extends ConsumerStatefulWidget {
   const MobileVibePage({super.key});
 
@@ -112,9 +100,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   Color _tapRippleColor = const Color(0xFF4F7CFF);
   int _tapRippleSeq = 0;
   Timer? _tapRippleTimer;
-  DateTime _lastDragMoveAt = DateTime.fromMillisecondsSinceEpoch(0);
-  double _scrollAccumX = 0.0;
-  double _scrollAccumY = 0.0;
   bool _showPlusMenu = false;
   bool _uploadingFile = false;
   bool _holdingMic = false;
@@ -126,7 +111,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   bool _overlayPermGranted = false;
   bool _a11yIslandEnabled = false;
   String _lastNotifKey = '';
-  final List<_PendingAttachment> _pendingAttachments = [];
+  final List<PendingAttachment> _pendingAttachments = [];
   OverlayEntry? _topToastEntry;
   Timer? _topToastTimer;
 
@@ -1174,7 +1159,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         final kindLabel = res.kind == 'image' ? '图片' : '文件';
         setState(() {
           _pendingAttachments.add(
-            _PendingAttachment(
+            PendingAttachment(
               localPath: path,
               filename: displayName,
               kind: res.kind,
@@ -1789,12 +1774,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       const SizedBox(height: 10),
                       if (sheetConnSnap.isConnected &&
                           sortIdeApps(_ideApps).any((a) => a.installed)) ...[
-                        _buildQuickAppStrip(
-                          p,
-                          sheetSetState: sheetSetState,
-                          onDone: () {
+                        MobileQuickAppStrip(
+                          palette: p,
+                          ideApps: _ideApps,
+                          loadingApps: _loadingApps,
+                          busyIdeId: _busyIdeId,
+                          onFocusIde: _focusIde,
+                          onLaunchIde: (app) => _launchIde(app, restart: false),
+                          onBeforeFocus: () {
                             if (ctx.mounted) Navigator.of(ctx).pop();
                           },
+                          onRefreshSheet: () => sheetSetState(() {}),
                         ),
                         const SizedBox(height: 10),
                       ],
@@ -2440,12 +2430,165 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                       ),
                     ),
                     RepaintBoundary(
-                      child: _buildScreenTab(
-                        p: p,
+                      child: MobileScreenTab(
+                        palette: p,
                         connected: connected,
                         contentState: contentState,
                         streamState: streamState,
+                        renderer:
+                            ref.read(remoteStreamProvider.notifier).renderer,
                         hostOs: connSnap.hostInfo?.os ?? '',
+                        screenSubMode: _screenSubMode,
+                        screenImmersive: _screenImmersive,
+                        screenLandscape: _screenLandscape,
+                        screenShowShortcutBar: _screenShowShortcutBar,
+                        screenKeyboardOpen: _screenKeyboardOpen,
+                        screenTouchMode: _screenTouchMode,
+                        stickyModifiers: _stickyModifiers,
+                        trackpadCursor: _trackpadCursor,
+                        trackpadSensitivity: _trackpadSensitivity,
+                        trackpadAcceleration: _trackpadAcceleration,
+                        screenInputCtrl: _screenInputCtrl,
+                        screenInputFocus: _screenInputFocus,
+                        tapRipplePos: _tapRipplePos,
+                        tapRippleColor: _tapRippleColor,
+                        tapRippleSeq: _tapRippleSeq,
+                        onSelectSubMode: (mode) {
+                          setState(() => _screenSubMode = mode);
+                          if (mode == 1) {
+                            if (connected) {
+                              unawaited(ref
+                                  .read(remoteStreamProvider.notifier)
+                                  .startStream(overrideMode: 'window'));
+                            }
+                          } else {
+                            if (streamState.isStreaming) {
+                              unawaited(ref
+                                  .read(remoteStreamProvider.notifier)
+                                  .stopStream());
+                            }
+                            if (connected) {
+                              unawaited(ref
+                                  .read(windowContentProvider.notifier)
+                                  .fetchSnapshot());
+                            }
+                          }
+                        },
+                        onCycleQuality: () => unawaited(ref
+                            .read(remoteStreamProvider.notifier)
+                            .cycleQualityPreset()),
+                        onToggleTransport: () {
+                          final next = streamState.transport == 'ws_mjpeg'
+                              ? 'webrtc'
+                              : 'ws_mjpeg';
+                          unawaited(ref
+                              .read(remoteStreamProvider.notifier)
+                              .startStream(overrideTransport: next));
+                        },
+                        onToggleStreamMode: () {
+                          final next = streamState.mode == 'screen'
+                              ? 'window'
+                              : 'screen';
+                          unawaited(ref
+                              .read(remoteStreamProvider.notifier)
+                              .startStream(overrideMode: next));
+                        },
+                        onCycleMonitor: () {
+                          HapticFeedback.selectionClick();
+                          unawaited(ref
+                              .read(remoteStreamProvider.notifier)
+                              .cycleMonitor());
+                        },
+                        onOpenSystemAudioVolume: _openSystemAudioVolumeSheet,
+                        onRefresh: () {
+                          if (_screenSubMode == 0) {
+                            unawaited(ref
+                                .read(windowContentProvider.notifier)
+                                .fetchSnapshot());
+                          } else {
+                            unawaited(ref
+                                .read(remoteStreamProvider.notifier)
+                                .startStream(overrideMode: streamState.mode));
+                          }
+                        },
+                        onToggleKeyboard: () {
+                          HapticFeedback.selectionClick();
+                          if (_screenKeyboardOpen) {
+                            _closeRemoteKeyboard();
+                          } else {
+                            _openRemoteKeyboard();
+                          }
+                        },
+                        onCycleTouchMode: () {
+                          HapticFeedback.selectionClick();
+                          final next = switch (_screenTouchMode) {
+                            'tap' => 'trackpad',
+                            'trackpad' => 'scroll',
+                            'scroll' => 'drag',
+                            _ => 'tap',
+                          };
+                          setState(() => _screenTouchMode = next);
+                          if (next == 'trackpad' && !_trackpadHintShown) {
+                            _trackpadHintShown = true;
+                            _showTopNotice(
+                              '触控板：单指移动 · 轻点左键 · 双击 · 长按/双指轻点右键 · 双指滚动 · 轻点后滑动=拖拽',
+                            );
+                          }
+                        },
+                        onCaptureAndAnnotate: () =>
+                            unawaited(_captureAndAnnotateForAi()),
+                        onOpenClipboard: () =>
+                            unawaited(_openRemoteClipboardSheet(p)),
+                        onToggleLandscape: () =>
+                            unawaited(_setScreenLandscape(!_screenLandscape)),
+                        onToggleImmersive: () =>
+                            unawaited(_setScreenImmersive(!_screenImmersive)),
+                        onOpenMore: () => _openRemoteMoreSheet(
+                          p: p,
+                          streamState: streamState,
+                          streamCtrl: ref.read(remoteStreamProvider.notifier),
+                          hostOs: connSnap.hostInfo?.os ?? '',
+                          connected: connected,
+                        ),
+                        onToggleStickyModifier: (modKey) {
+                          setState(() {
+                            if (_stickyModifiers.contains(modKey)) {
+                              _stickyModifiers.remove(modKey);
+                            } else {
+                              _stickyModifiers.add(modKey);
+                            }
+                          });
+                        },
+                        onSendShortcutKey: (keyName, mods) {
+                          final merged =
+                              <String>{...mods, ..._stickyModifiers}.toList();
+                          if (_stickyModifiers.isNotEmpty) {
+                            setState(() => _stickyModifiers.clear());
+                          }
+                          ref
+                              .read(remoteStreamProvider.notifier)
+                              .sendRemoteKey(keyName, modifiers: merged);
+                        },
+                        onSnapshotTap: (xNorm, yNorm) => ref
+                            .read(windowContentProvider.notifier)
+                            .sendSnapshotClick(xNorm: xNorm, yNorm: yNorm),
+                        onPointer: ({
+                          required String action,
+                          String button = 'left',
+                          required double xNorm,
+                          required double yNorm,
+                          double deltaX = 0.0,
+                          double deltaY = 0.0,
+                        }) =>
+                            ref.read(remoteStreamProvider.notifier).sendPointer(
+                                  action: action,
+                                  button: button,
+                                  xNorm: xNorm,
+                                  yNorm: yNorm,
+                                  deltaX: deltaX,
+                                  deltaY: deltaY,
+                                ),
+                        onTriggerRipple: _triggerScreenRipple,
                       ),
                     ),
                     RepaintBoundary(
@@ -2776,19 +2919,28 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             child: Padding(
               padding: EdgeInsets.symmetric(horizontal: blocks.isEmpty ? 14 : 4),
               child: blocks.isEmpty
-                  ? _buildGreetingHome(
-                      p,
-                      connected,
-                      connPhase,
-                      activeHostName,
-                      sessions,
-                      contentCtrl,
+                  ? MobileGreetingHome(
+                      palette: p,
+                      connected: connected,
+                      connPhase: connPhase,
+                      activeHostName: activeHostName,
+                      sessions: sessions,
+                      onSelectSession: (sid, {title}) =>
+                          contentCtrl.selectSession(sid, title: title),
+                      onFetchContent: () =>
+                          unawaited(contentCtrl.fetchContent()),
+                      onSwitchTab: _switchToTab,
                     )
                   : NativeChatView(
                       contentState: contentState,
                       connected: connected,
                       compactHeader: true,
                       onPullDraftToInput: _insertDraft,
+                      onQuoteToChat: (snippet) {
+                        final cur = _inputCtrl.text.trimRight();
+                        final next = cur.isEmpty ? snippet : '$cur\n$snippet';
+                        _insertDraft(next);
+                      },
                       scrollToLatestSignal: _chatScrollToLatest,
                     ),
             ),
@@ -2799,12 +2951,162 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         if (_showPlusMenu)
           KeyedSubtree(
             key: const ValueKey('vh_plus_drawer'),
-            child: _buildPlusToolsDrawer(
-                p, connected, winState, content, activeModel),
+            child: MobilePlusToolsDrawer(
+              palette: p,
+              connected: connected,
+              uploadingFile: _uploadingFile,
+              autoRefresh: contentState.autoRefresh,
+              promptTemplates: ref.watch(promptTemplatesProvider),
+              onPickAndUploadFile:
+                  connected && !_uploadingFile ? _pickAndUploadFile : null,
+              onOpenModelPicker: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      openModelPickerSheet(
+                        context,
+                        ref,
+                        activeModel,
+                        content?.availableModels ?? const <String>[],
+                        winState.selectedWindowId,
+                      );
+                    }
+                  : null,
+              onOpenUsageQuota: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      showUsageQuotaSheet(context, ref);
+                    }
+                  : null,
+              onAccept: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      ref.read(hostActionProvider).sendControlKey(
+                            key: 'vh:accept',
+                            targetWindowId: winState.selectedWindowId,
+                          );
+                    }
+                  : null,
+              onReject: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      ref.read(hostActionProvider).sendControlKey(
+                            key: 'vh:reject',
+                            targetWindowId: winState.selectedWindowId,
+                          );
+                    }
+                  : null,
+              onContinue:
+                  connected ? () => _sendText(overrideText: '继续') : null,
+              onToggleAutoRefresh: connected
+                  ? () => contentCtrl.setAutoRefresh(!contentState.autoRefresh)
+                  : null,
+              onRefreshChat: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      unawaited(contentCtrl.fetchContent());
+                    }
+                  : null,
+              onOpenDevPorts: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      final settings = ref.read(settingsProvider);
+                      final base = httpBaseFromWsUrl(settings.wsUrl);
+                      if (base == null) {
+                        _showTopNotice('当前主机地址无效', isError: true);
+                        return;
+                      }
+                      unawaited(
+                        showDevPortsSheet(
+                          context: context,
+                          hostHttpBase: base,
+                          hostToken: settings.token,
+                          tlsCertSha256: settings.activeHost.tlsCertSha256,
+                          palette: p,
+                        ),
+                      );
+                    }
+                  : null,
+              onOpenGitChanges: connected
+                  ? () {
+                      setState(() => _showPlusMenu = false);
+                      final settings = ref.read(settingsProvider);
+                      final base = httpBaseFromWsUrl(settings.wsUrl);
+                      if (base == null) {
+                        _showTopNotice('当前主机地址无效', isError: true);
+                        return;
+                      }
+                      unawaited(
+                        openGitChangesSheet(
+                          context,
+                          hostHttpBase: base,
+                          hostToken: settings.token,
+                          tlsCertSha256: settings.activeHost.tlsCertSha256,
+                          palette: p,
+                          initialRepoPath: activeSession?.projectPath,
+                          onSendDiffToAi: (snippet) {
+                            final cur = _inputCtrl.text.trimRight();
+                            final next =
+                                cur.isEmpty ? snippet : '$cur\n\n$snippet';
+                            _insertDraft(next);
+                          },
+                        ),
+                      );
+                    }
+                  : null,
+              onInsertDraft: _insertDraft,
+              onSendText: (txt) => unawaited(_sendText(overrideText: txt)),
+              onManageTemplates: () {
+                setState(() => _showPlusMenu = false);
+                unawaited(
+                  showPromptTemplatesSheet(
+                    context,
+                    ref,
+                    palette: p,
+                    onTrigger: (tpl) => tpl.autoSend
+                        ? unawaited(_sendText(overrideText: tpl.content))
+                        : _insertDraft(tpl.content),
+                  ),
+                );
+              },
+              onSendControlKey: (key, {List<String> modifiers = const []}) {
+                setState(() => _showPlusMenu = false);
+                ref.read(hostActionProvider).sendControlKey(
+                      key: key,
+                      modifiers: modifiers,
+                      targetWindowId: winState.selectedWindowId,
+                    );
+              },
+            ),
           ),
 
         // Fixed Collapsible Queued Messages Bar (above bottom composer)
-        if (effectiveQueue.isNotEmpty) _buildQueuePanel(p, effectiveQueue),
+        if (effectiveQueue.isNotEmpty)
+          MobileQueuePanel(
+            palette: p,
+            queue: effectiveQueue,
+            expanded: _queueExpanded,
+            onToggleExpanded: () =>
+                setState(() => _queueExpanded = !_queueExpanded),
+            onInterruptAgent: () => _interruptCurrentAgent(),
+            onInterruptAndSteer: (qText) => unawaited(
+              _interruptAndSteer(qText, removeFromLocalQueue: true),
+            ),
+            onRemoveQueued: (qText) {
+              setState(() {
+                _localQueuedItems.removeWhere(
+                    (item) => isOptimisticQueueMatched(item.text, [qText]));
+              });
+              ref.read(hostActionProvider).sendControlKey(
+                    key: 'vh:delete_queued:$qText',
+                    targetWindowId:
+                        ref.read(windowControllerProvider).selectedWindowId,
+                  );
+              Future<void>.delayed(const Duration(milliseconds: 500), () {
+                if (!mounted) return;
+                unawaited(ref.read(windowContentProvider.notifier).fetchContent());
+              });
+            },
+          ),
 
         // Live Agent status strip when working (sole Stop button lives in composer)
         if (connected && content != null && content.agentStatus == 'working')
@@ -2907,7 +3209,11 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         if (_pendingAttachments.isNotEmpty)
           KeyedSubtree(
             key: const ValueKey('vh_pending_attachments'),
-            child: _buildPendingAttachmentsBar(p),
+            child: MobilePendingAttachmentsBar(
+              palette: p,
+              attachments: _pendingAttachments,
+              onRemove: _removePendingAttachment,
+            ),
           ),
 
         // LingGuang Floating Pill Composer
@@ -2918,799 +3224,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           isWorking: content?.agentStatus == 'working',
         ),
       ],
-    );
-  }
-
-  Widget _buildGreetingHome(
-    VibePalette p,
-    bool connected,
-    ConnectionPhase connPhase,
-    String activeHostName,
-    List<AgentSessionItem> sessions,
-    WindowContentController contentCtrl,
-  ) {
-    final now = DateTime.now();
-    final monthStr = '${now.month}';
-    final dayStr = '/${now.day.toString().padLeft(2, '0')}';
-    final isConnecting = connPhase == ConnectionPhase.connecting ||
-        connPhase == ConnectionPhase.authenticating ||
-        connPhase == ConnectionPhase.reconnecting;
-
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(6, 14, 6, 18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          RichText(
-            text: TextSpan(
-              children: [
-                TextSpan(
-                  text: monthStr,
-                  style: TextStyle(
-                    fontSize: 32,
-                    fontWeight: FontWeight.w600,
-                    color: p.text,
-                    letterSpacing: -0.5,
-                  ),
-                ),
-                TextSpan(
-                  text: dayStr,
-                  style: TextStyle(
-                    fontSize: 21,
-                    fontWeight: FontWeight.w400,
-                    color: p.text.withValues(alpha: 0.72),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            '平凡开发里的大小事\n交给 VibeHelper 就好',
-            style: TextStyle(
-              fontSize: 25,
-              fontWeight: FontWeight.w600,
-              height: 1.38,
-              color: p.text,
-              letterSpacing: -0.2,
-            ),
-          ),
-          const SizedBox(height: 24),
-          if (connected && sessions.isNotEmpty) ...[
-            for (int i = 0; i < math.min(3, sessions.length); i++) ...[
-              _buildGreetingCard(
-                p: p,
-                icon: i == 0
-                    ? Icons.auto_awesome_rounded
-                    : (i == 1
-                        ? Icons.code_rounded
-                        : Icons.chat_bubble_outline_rounded),
-                iconColor: i == 0 ? p.accent : const Color(0xFF0EA5E9),
-                title: sessions[i].title,
-                subtitle:
-                    '${sessions[i].projectName.isNotEmpty ? '[${sessions[i].projectName}] · ' : ''}${sessions[i].agent.toUpperCase()} · ${sessions[i].turnCount} 条对话 · 点击恢复上下文',
-                highlight: i == 0,
-                onTap: () => contentCtrl.selectSession(
-                  sessions[i].id,
-                  title: sessions[i].title,
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-          ] else ...[
-            _buildGreetingCard(
-              p: p,
-              icon: Icons.dns_rounded,
-              iconColor: p.accent,
-              title: connected
-                  ? '已连接宿主机 · 拉取 IDE 对话'
-                  : (isConnecting
-                      ? '正在自动连接 $activeHostName...'
-                      : '连接电脑或 Linux 宿主机'),
-              subtitle: connected
-                  ? '直接读取 Antigravity / ChatGPT / Claude / VS Code / Cursor 实时会话'
-                  : (isConnecting
-                      ? '正在探测可用宿主机并建立实时连接'
-                      : '支持多 Host 健康监控与一键无感切换'),
-              highlight: !connected,
-              onTap: () {
-                if (connected) {
-                  unawaited(contentCtrl.fetchContent(resetSession: true));
-                } else {
-                  _switchToTab(3);
-                }
-              },
-            ),
-            const SizedBox(height: 12),
-            _buildGreetingCard(
-              p: p,
-              icon: Icons.rocket_launch_rounded,
-              iconColor: const Color(0xFF0EA5E9),
-              title: '一键启动 AI IDE 与对话应用 (CDP)',
-              subtitle: 'Antigravity / ChatGPT / Claude / VS Code / Cursor 启动与切换',
-              onTap: () => _switchToTab(3),
-            ),
-            const SizedBox(height: 12),
-            _buildGreetingCard(
-              p: p,
-              icon: Icons.screenshot_monitor_rounded,
-              iconColor: const Color(0xFF10B981),
-              title: '低延迟远程控屏与触控',
-              subtitle: 'WS 极速流 / WebRTC 画面支持双指缩放与远程点击',
-              highlight: connected,
-              onTap: () => _switchToTab(1),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildGreetingCard({
-    required VibePalette p,
-    required IconData icon,
-    required Color iconColor,
-    required String title,
-    required String subtitle,
-    required VoidCallback onTap,
-    bool highlight = false,
-  }) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(24),
-      onTap: () {
-        HapticFeedback.selectionClick();
-        onTap();
-      },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-        decoration: BoxDecoration(
-          gradient: highlight && !p.isDark
-              ? const LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    Color(0xFFFFFFFF),
-                    Color(0xFFF3F4FF),
-                    Color(0xFFFCF2F8),
-                  ],
-                )
-              : null,
-          color: highlight && !p.isDark
-              ? null
-              : p.panel.withValues(alpha: p.isDark ? 1.0 : 0.92),
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(
-            color: highlight
-                ? p.accent.withValues(alpha: 0.25)
-                : p.border.withValues(alpha: 0.8),
-          ),
-          boxShadow: p.isDark
-              ? null
-              : [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.035),
-                    blurRadius: 14,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: iconColor.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Icon(icon, size: 22, color: iconColor),
-            ),
-            const SizedBox(width: 13),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                      color: p.text,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    subtitle,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: p.muted,
-                      height: 1.35,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 10),
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                color: p.panelAlt,
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                Icons.north_east_rounded,
-                size: 18,
-                color: p.text,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPlusToolsDrawer(
-    VibePalette p,
-    bool connected,
-    WindowListState winState,
-    WindowContentMessage? content,
-    String activeModel,
-  ) {
-    final actions = ref.read(hostActionProvider);
-    final contentCtrl = ref.read(windowContentProvider.notifier);
-    final autoRefresh = ref.watch(
-      windowContentProvider.select((s) => s.autoRefresh),
-    );
-    final targetWindowId = winState.selectedWindowId;
-
-    Widget primaryTile({
-      required IconData icon,
-      required String label,
-      Color? tintColor,
-      bool semanticTint = false,
-      VoidCallback? onTap,
-    }) {
-      final enabled = onTap != null;
-      final base = tintColor ?? p.text;
-      final fg = enabled ? base : p.muted;
-      final bg = semanticTint
-          ? base.withValues(alpha: enabled ? 0.10 : 0.04)
-          : p.panelAlt;
-      final border = semanticTint
-          ? base.withValues(alpha: enabled ? 0.28 : 0.12)
-          : p.border;
-      return Expanded(
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: border),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 15, color: fg),
-                const SizedBox(width: 4),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: fg,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    Widget slashChip(String label, VoidCallback? onTap) {
-      final enabled = onTap != null;
-      return InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: p.panelAlt,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: p.border),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: enabled ? p.text : p.muted,
-            ),
-          ),
-        ),
-      );
-    }
-
-    Widget keyCap({
-      required String label,
-      Color? color,
-      VoidCallback? onTap,
-    }) {
-      final enabled = onTap != null;
-      final fg = enabled ? (color ?? p.text) : p.muted;
-      return Expanded(
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-            decoration: BoxDecoration(
-              color: p.panelAlt,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: p.border),
-            ),
-            child: Center(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: fg,
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: p.border),
-        boxShadow: p.isDark
-            ? null
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.06),
-                  blurRadius: 16,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              primaryTile(
-                icon: Icons.attach_file_rounded,
-                label: _uploadingFile ? '上传中...' : '传图/文件',
-                tintColor: p.accent,
-                onTap: connected && !_uploadingFile ? _pickAndUploadFile : null,
-              ),
-              const SizedBox(width: 7),
-              primaryTile(
-                icon: Icons.tune_rounded,
-                label: '切换模型',
-                tintColor: p.accent,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        openModelPickerSheet(
-                          context,
-                          ref,
-                          activeModel,
-                          content?.availableModels ?? const <String>[],
-                          targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              primaryTile(
-                icon: Icons.data_usage_rounded,
-                label: '额度与用量',
-                tintColor: p.accent,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        showUsageQuotaSheet(context, ref);
-                      }
-                    : null,
-              ),
-            ],
-          ),
-          const SizedBox(height: 7),
-          Row(
-            children: [
-              primaryTile(
-                icon: Icons.check_rounded,
-                label: '允许',
-                tintColor: p.success,
-                semanticTint: true,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        actions.sendControlKey(
-                          key: 'vh:accept',
-                          targetWindowId: targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              primaryTile(
-                icon: Icons.close_rounded,
-                label: '拒绝',
-                tintColor: p.danger,
-                semanticTint: true,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        actions.sendControlKey(
-                          key: 'vh:reject',
-                          targetWindowId: targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              primaryTile(
-                icon: Icons.play_arrow_rounded,
-                label: '继续',
-                tintColor: p.accent,
-                semanticTint: true,
-                onTap: connected ? () => _sendText(overrideText: '继续') : null,
-              ),
-            ],
-          ),
-          const SizedBox(height: 7),
-          Row(
-            children: [
-              primaryTile(
-                icon: autoRefresh
-                    ? Icons.sync_rounded
-                    : Icons.sync_disabled_rounded,
-                label: autoRefresh ? '自动同步:开' : '自动同步:关',
-                tintColor: autoRefresh ? p.success : p.muted,
-                semanticTint: autoRefresh,
-                onTap: connected
-                    ? () => contentCtrl.setAutoRefresh(!autoRefresh)
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              primaryTile(
-                icon: Icons.refresh_rounded,
-                label: '刷新对话',
-                tintColor: p.accent,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        unawaited(contentCtrl.fetchContent());
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              primaryTile(
-                icon: Icons.language_rounded,
-                label: '端口预览',
-                tintColor: p.accent,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        final settings = ref.read(settingsProvider);
-                        final base = httpBaseFromWsUrl(settings.wsUrl);
-                        if (base == null) {
-                          _showTopNotice('当前主机地址无效', isError: true);
-                          return;
-                        }
-                        unawaited(
-                          showDevPortsSheet(
-                            context: context,
-                            hostHttpBase: base,
-                            hostToken: settings.token,
-                            tlsCertSha256: settings.activeHost.tlsCertSha256,
-                            palette: p,
-                          ),
-                        );
-                      }
-                    : null,
-              ),
-            ],
-          ),
-          const SizedBox(height: 9),
-          Divider(height: 1, color: p.border),
-          const SizedBox(height: 9),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              slashChip(
-                '/plan',
-                connected ? () => _insertDraft('/plan ') : null,
-              ),
-              slashChip(
-                '/boost',
-                connected ? () => _insertDraft('/boost ') : null,
-              ),
-              slashChip(
-                '/compact',
-                connected ? () => _sendText(overrideText: '/compact') : null,
-              ),
-              slashChip(
-                '/goal',
-                connected ? () => _insertDraft('/goal ') : null,
-              ),
-              slashChip(
-                '/grill-me',
-                connected ? () => _insertDraft('/grill-me ') : null,
-              ),
-              for (final tpl in ref.watch(promptTemplatesProvider))
-                slashChip(
-                  tpl.title,
-                  () => tpl.autoSend
-                      ? unawaited(_sendText(overrideText: tpl.content))
-                      : _insertDraft(tpl.content),
-                ),
-              slashChip(
-                '+ 管理指令',
-                () {
-                  setState(() => _showPlusMenu = false);
-                  unawaited(
-                    showPromptTemplatesSheet(
-                      context,
-                      ref,
-                      palette: p,
-                      onTrigger: (tpl) => tpl.autoSend
-                          ? unawaited(_sendText(overrideText: tpl.content))
-                          : _insertDraft(tpl.content),
-                    ),
-                  );
-                },
-              ),
-            ],
-          ),
-          const SizedBox(height: 7),
-          Row(
-            children: [
-              keyCap(
-                label: 'Esc',
-                color: p.warning,
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        actions.sendControlKey(
-                          key: 'Escape',
-                          targetWindowId: targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              keyCap(
-                label: 'Ctrl+Z',
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        actions.sendControlKey(
-                          key: 'z',
-                          modifiers: const ['ctrl'],
-                          targetWindowId: targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              keyCap(
-                label: 'Ctrl+C',
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        actions.sendControlKey(
-                          key: 'c',
-                          modifiers: const ['ctrl'],
-                          targetWindowId: targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-              const SizedBox(width: 7),
-              keyCap(
-                label: 'Enter',
-                onTap: connected
-                    ? () {
-                        setState(() => _showPlusMenu = false);
-                        actions.sendControlKey(
-                          key: 'Enter',
-                          targetWindowId: targetWindowId,
-                        );
-                      }
-                    : null,
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showLocalImagePreview(_PendingAttachment att) {
-    showDialog<void>(
-      context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.88),
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.transparent,
-        insetPadding: const EdgeInsets.all(12),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: InteractiveViewer(
-                minScale: 0.6,
-                maxScale: 4.0,
-                child: Center(
-                  child: Image.file(
-                    File(att.localPath),
-                    fit: BoxFit.contain,
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              top: 8,
-              right: 8,
-              child: Material(
-                color: Colors.black.withValues(alpha: 0.6),
-                shape: const CircleBorder(),
-                child: IconButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  icon: const Icon(Icons.close_rounded, color: Colors.white),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPendingAttachmentsBar(VibePalette p) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: p.panel.withValues(alpha: p.isDark ? 0.94 : 0.96),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: p.border),
-        ),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              for (int i = 0; i < _pendingAttachments.length; i++) ...[
-                if (i > 0) const SizedBox(width: 8),
-                if (_pendingAttachments[i].kind == 'image')
-                  Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      GestureDetector(
-                        onTap: () =>
-                            _showLocalImagePreview(_pendingAttachments[i]),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(10),
-                          child: Container(
-                            width: 56,
-                            height: 56,
-                            decoration: BoxDecoration(
-                              color: p.panelAlt,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: p.border),
-                            ),
-                            child: Image.file(
-                              File(_pendingAttachments[i].localPath),
-                              width: 56,
-                              height: 56,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Icon(
-                                Icons.broken_image_outlined,
-                                size: 22,
-                                color: p.muted,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      Positioned(
-                        top: -5,
-                        right: -5,
-                        child: GestureDetector(
-                          onTap: () => _removePendingAttachment(i),
-                          child: Container(
-                            width: 18,
-                            height: 18,
-                            decoration: BoxDecoration(
-                              color: p.isDark
-                                  ? const Color(0xFF1F2430)
-                                  : Colors.black.withValues(alpha: 0.72),
-                              shape: BoxShape.circle,
-                              border: Border.all(color: p.panel, width: 1.5),
-                            ),
-                            child: const Icon(
-                              Icons.close_rounded,
-                              size: 11,
-                              color: Colors.white,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  )
-                else
-                  Container(
-                    height: 40,
-                    padding: const EdgeInsets.fromLTRB(9, 0, 6, 0),
-                    decoration: BoxDecoration(
-                      color: p.panelAlt,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: p.border),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.insert_drive_file_outlined,
-                            size: 15, color: p.accent),
-                        const SizedBox(width: 5),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 140),
-                          child: Text(
-                            _pendingAttachments[i].filename,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: p.text,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(999),
-                          onTap: () => _removePendingAttachment(i),
-                          child: Padding(
-                            padding: const EdgeInsets.all(2),
-                            child:
-                                Icon(Icons.close_rounded, size: 14, color: p.muted),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ],
-          ),
-        ),
-      ),
     );
   }
 
@@ -3901,199 +3414,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     );
   }
 
-  Widget _buildQueuePanel(VibePalette p, List<String> queue) {
-    return Padding(
-      key: const ValueKey('vh_queue_panel'),
-      padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-      child: Container(
-        decoration: BoxDecoration(
-          color: p.panel.withValues(alpha: p.isDark ? 0.94 : 0.96),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: p.accent.withValues(alpha: 0.35)),
-          boxShadow: p.isDark
-              ? null
-              : [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.04),
-                    blurRadius: 10,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            InkWell(
-              borderRadius: BorderRadius.circular(14),
-              onTap: () => setState(() => _queueExpanded = !_queueExpanded),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                child: Row(
-                  children: [
-                    Icon(Icons.playlist_play_rounded,
-                        size: 16, color: p.accent),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        '排队中 (${queue.length} 条待执行)',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: p.accent,
-                        ),
-                      ),
-                    ),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(7),
-                      onTap: () => _interruptCurrentAgent(),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
-                        margin: const EdgeInsets.only(right: 6),
-                        decoration: BoxDecoration(
-                          color: p.warning.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(7),
-                          border: Border.all(
-                              color: p.warning.withValues(alpha: 0.5)),
-                        ),
-                        child: Text(
-                          '打断',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: p.warning,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Icon(
-                      _queueExpanded
-                          ? Icons.expand_less_rounded
-                          : Icons.expand_more_rounded,
-                      size: 18,
-                      color: p.muted,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            if (_queueExpanded) ...[
-              Divider(height: 1, color: p.border.withValues(alpha: 0.7)),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 110),
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
-                  itemCount: queue.length,
-                  itemBuilder: (_, idx) => Padding(
-                    padding: EdgeInsets.only(top: idx > 0 ? 4 : 0),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Container(
-                          width: 18,
-                          height: 18,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: p.panelAlt,
-                            borderRadius: BorderRadius.circular(5),
-                          ),
-                          child: Text(
-                            '${idx + 1}',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: p.accent,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 7),
-                        Expanded(
-                          child: Text(
-                            queue[idx],
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: p.text,
-                              height: 1.3,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(7),
-                          onTap: () => unawaited(
-                            _interruptAndSteer(
-                              queue[idx],
-                              removeFromLocalQueue: true,
-                            ),
-                          ),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 7, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: p.accent.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(7),
-                              border: Border.all(
-                                  color: p.accent.withValues(alpha: 0.45)),
-                            ),
-                            child: Text(
-                              '打断发送',
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                                color: p.accent,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        InkWell(
-                          borderRadius: BorderRadius.circular(7),
-                          onTap: () {
-                            final qText = queue[idx];
-                            HapticFeedback.lightImpact();
-                            setState(() {
-                              _localQueuedItems.removeWhere((item) =>
-                                  isOptimisticQueueMatched(item.text, [qText]));
-                            });
-                            ref.read(hostActionProvider).sendControlKey(
-                                  key: 'vh:delete_queued:$qText',
-                                  targetWindowId: ref
-                                      .read(windowControllerProvider)
-                                      .selectedWindowId,
-                                );
-                            Future<void>.delayed(
-                                const Duration(milliseconds: 500), () {
-                              if (!mounted) return;
-                              unawaited(ref
-                                  .read(windowContentProvider.notifier)
-                                  .fetchContent());
-                            });
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.all(3),
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 16,
-                              color: p.muted,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
   // ---------------------------------------------------------------------------
   // Tab 1: 控屏 (Live Stream / Snapshot + ZoomableViewport + Remote IME Dock)
   // ---------------------------------------------------------------------------
@@ -4252,7 +3572,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       if (up.ok) {
         setState(() {
           _pendingAttachments.add(
-            _PendingAttachment(
+            PendingAttachment(
               localPath: outPath,
               filename: up.filename.isNotEmpty ? up.filename : filename,
               kind: 'image',
@@ -4989,998 +4309,6 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             },
           );
         },
-      ),
-    );
-  }
-
-  Widget _buildScreenTab({
-    required VibePalette p,
-    required bool connected,
-    required WindowContentState contentState,
-    required RemoteStreamState streamState,
-    required String hostOs,
-  }) {
-    final contentCtrl = ref.read(windowContentProvider.notifier);
-    final streamCtrl = ref.read(remoteStreamProvider.notifier);
-    final modeLabel = switch (_screenTouchMode) {
-      'trackpad' => '触控板',
-      'scroll' => '滚轮',
-      'drag' => '拖拽',
-      _ => '点击',
-    };
-
-    return Stack(
-      children: [
-        Column(
-          children: [
-            if (!_screenImmersive)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _screenPill(
-                        p: p,
-                        label: '实时画面',
-                        active: _screenSubMode == 1,
-                        onTap: () {
-                          setState(() => _screenSubMode = 1);
-                          if (connected) {
-                            unawaited(streamCtrl.startStream(overrideMode: 'window'));
-                          }
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: '静态快照',
-                        active: _screenSubMode == 0,
-                        onTap: () {
-                          setState(() => _screenSubMode = 0);
-                          if (streamState.isStreaming) {
-                            unawaited(streamCtrl.stopStream());
-                          }
-                          if (connected) {
-                            unawaited(contentCtrl.fetchSnapshot());
-                          }
-                        },
-                      ),
-                      const SizedBox(width: 8),
-                      if (_screenSubMode == 1) ...[
-                        if (streamState.mode != 'audio_only') ...[
-                          _screenPill(
-                            p: p,
-                            label: '画质:${streamState.qualityPresetLabel}',
-                            active: false,
-                            textColor: p.success,
-                            onTap: connected
-                                ? () => unawaited(streamCtrl.cycleQualityPreset())
-                                : null,
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        _screenPill(
-                          p: p,
-                          label: streamState.isWsVideo ? 'WS极速流' : 'WebRTC',
-                          active: false,
-                          textColor: p.accent,
-                          onTap: connected
-                              ? () {
-                                  final next = streamState.transport == 'ws_mjpeg'
-                                      ? 'webrtc'
-                                      : 'ws_mjpeg';
-                                  unawaited(
-                                    streamCtrl.startStream(overrideTransport: next),
-                                  );
-                                }
-                              : null,
-                        ),
-                        const SizedBox(width: 6),
-                        _screenPill(
-                          p: p,
-                          label: streamState.mode == 'screen' ? '整屏' : '单窗',
-                          active: false,
-                          onTap: connected
-                              ? () {
-                                  final next = streamState.mode == 'screen'
-                                      ? 'window'
-                                      : 'screen';
-                                  unawaited(
-                                    streamCtrl.startStream(overrideMode: next),
-                                  );
-                                }
-                              : null,
-                        ),
-                        const SizedBox(width: 6),
-                        if (streamState.mode == 'screen' &&
-                            streamState.monitorCount > 1) ...[
-                          _screenPill(
-                            p: p,
-                            label:
-                                '屏${streamState.monitorIndex + 1}/${streamState.monitorCount}',
-                            active: true,
-                            icon: Icons.desktop_windows_rounded,
-                            onTap: connected
-                                ? () {
-                                    HapticFeedback.selectionClick();
-                                    unawaited(streamCtrl.cycleMonitor());
-                                  }
-                                : null,
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        if (streamState.systemAudioEnabled) ...[
-                          _screenPill(
-                            p: p,
-                            label: !streamState.systemAudioActive
-                                ? '声音:待'
-                                : (streamState.systemAudioMuted
-                                    ? '声音:静音'
-                                    : '声音:${(streamState.systemAudioVolume * 100).round()}%'),
-                            active: streamState.systemAudioActive &&
-                                !streamState.systemAudioMuted,
-                            icon: streamState.systemAudioMuted
-                                ? Icons.volume_off_rounded
-                                : Icons.volume_up_rounded,
-                            textColor: streamState.systemAudioActive
-                                ? p.success
-                                : p.accent,
-                            onTap: connected
-                                ? _openSystemAudioVolumeSheet
-                                : null,
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                      ],
-                      _screenPill(
-                        p: p,
-                        label: '刷新',
-                        active: false,
-                        textColor: p.accent,
-                        onTap: connected
-                            ? () {
-                                if (_screenSubMode == 0) {
-                                  unawaited(contentCtrl.fetchSnapshot());
-                                } else {
-                                  unawaited(streamCtrl.startStream(
-                                    overrideMode: streamState.mode,
-                                  ));
-                                }
-                              }
-                            : null,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            Expanded(
-              child: Padding(
-                padding: _screenImmersive
-                    ? EdgeInsets.zero
-                    : const EdgeInsets.fromLTRB(14, 0, 14, 6),
-                child: _screenSubMode == 0
-                    ? _buildSnapshotViewer(p, contentState, contentCtrl)
-                    : _buildWebRtcViewer(p, streamState, streamCtrl),
-              ),
-            ),
-            if (_screenShowShortcutBar || _screenKeyboardOpen)
-              _buildRemoteShortcutBar(p: p, connected: connected, streamCtrl: streamCtrl),
-            if (!_screenImmersive || _screenKeyboardOpen)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _screenPill(
-                        p: p,
-                        label: _screenKeyboardOpen ? '键盘(开)' : '键盘',
-                        active: _screenKeyboardOpen,
-                        icon: Icons.keyboard_rounded,
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          if (_screenKeyboardOpen) {
-                            _closeRemoteKeyboard();
-                          } else {
-                            _openRemoteKeyboard();
-                          }
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: '模式:$modeLabel',
-                        active: _screenTouchMode != 'tap',
-                        icon: switch (_screenTouchMode) {
-                          'trackpad' => Icons.mouse_rounded,
-                          'scroll' => Icons.swap_vert_rounded,
-                          'drag' => Icons.open_with_rounded,
-                          _ => Icons.touch_app_rounded,
-                        },
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          final next = switch (_screenTouchMode) {
-                            'tap' => 'trackpad',
-                            'trackpad' => 'scroll',
-                            'scroll' => 'drag',
-                            _ => 'tap',
-                          };
-                          setState(() => _screenTouchMode = next);
-                          if (next == 'trackpad' && !_trackpadHintShown) {
-                            _trackpadHintShown = true;
-                            _showTopNotice(
-                              '触控板：单指移动 · 轻点左键 · 双击 · 长按/双指轻点右键 · 双指滚动 · 轻点后滑动=拖拽',
-                            );
-                          }
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: '标注发AI',
-                        active: false,
-                        icon: Icons.draw_rounded,
-                        textColor: p.accent,
-                        onTap: connected
-                            ? () => unawaited(_captureAndAnnotateForAi())
-                            : null,
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: '剪贴板',
-                        active: false,
-                        icon: Icons.content_paste_rounded,
-                        onTap: connected
-                            ? () => unawaited(_openRemoteClipboardSheet(p))
-                            : null,
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: _screenLandscape ? '竖屏' : '横屏',
-                        active: _screenLandscape,
-                        icon: Icons.screen_rotation_rounded,
-                        onTap: () => unawaited(_setScreenLandscape(!_screenLandscape)),
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: _screenImmersive ? '退出全屏' : '沉浸全屏',
-                        active: _screenImmersive,
-                        icon: _screenImmersive
-                            ? Icons.fullscreen_exit_rounded
-                            : Icons.fullscreen_rounded,
-                        onTap: () => unawaited(_setScreenImmersive(!_screenImmersive)),
-                      ),
-                      const SizedBox(width: 6),
-                      _screenPill(
-                        p: p,
-                        label: '更多',
-                        active: false,
-                        icon: Icons.tune_rounded,
-                        onTap: () => _openRemoteMoreSheet(
-                          p: p,
-                          streamState: streamState,
-                          streamCtrl: streamCtrl,
-                          hostOs: hostOs,
-                          connected: connected,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
-        Positioned(
-          left: 0,
-          bottom: 0,
-          width: 1,
-          height: 1,
-          child: IgnorePointer(
-            child: Opacity(
-              opacity: 0.0,
-              child: TextField(
-                controller: _screenInputCtrl,
-                focusNode: _screenInputFocus,
-                keyboardType: TextInputType.multiline,
-                textInputAction: TextInputAction.newline,
-                maxLines: null,
-                autocorrect: false,
-                enableSuggestions: true,
-                showCursor: false,
-                decoration: const InputDecoration(
-                  border: InputBorder.none,
-                  isCollapsed: true,
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildRemoteShortcutBar({
-    required VibePalette p,
-    required bool connected,
-    required RemoteStreamController streamCtrl,
-  }) {
-    const stickyMods = <(String, String)>[
-      ('Ctrl', 'ctrl'),
-      ('Alt', 'alt'),
-      ('Shift', 'shift'),
-      ('Win+', 'meta'),
-    ];
-    const shortcuts = <(String, String, List<String>)>[
-      ('Esc', 'esc', []),
-      ('Tab', 'tab', []),
-      ('⌫', 'backspace', []),
-      ('↵', 'enter', []),
-      ('↑', 'up', []),
-      ('↓', 'down', []),
-      ('←', 'left', []),
-      ('→', 'right', []),
-      ('Ctrl+C', 'c', ['ctrl']),
-      ('Ctrl+V', 'v', ['ctrl']),
-      ('Ctrl+Z', 'z', ['ctrl']),
-      ('Ctrl+A', 'a', ['ctrl']),
-      ('Ctrl+S', 's', ['ctrl']),
-      ('Ctrl+W', 'w', ['ctrl']),
-      ('Alt+Tab', 'tab', ['alt']),
-      ('Win', 'meta', []),
-    ];
-
-    final totalCount = stickyMods.length + shortcuts.length;
-
-    return Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: totalCount,
-        separatorBuilder: (_, __) => const SizedBox(width: 6),
-        itemBuilder: (_, idx) {
-          if (idx < stickyMods.length) {
-            final (label, modKey) = stickyMods[idx];
-            final active = _stickyModifiers.contains(modKey);
-            return InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: connected
-                  ? () {
-                      HapticFeedback.selectionClick();
-                      setState(() {
-                        if (active) {
-                          _stickyModifiers.remove(modKey);
-                        } else {
-                          _stickyModifiers.add(modKey);
-                        }
-                      });
-                    }
-                  : null,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: active
-                      ? p.accent.withValues(alpha: 0.22)
-                      : p.panel,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: active ? p.accent : p.border,
-                    width: active ? 1.3 : 1.0,
-                  ),
-                ),
-                alignment: Alignment.center,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (active) ...[
-                      Container(
-                        width: 5,
-                        height: 5,
-                        decoration: BoxDecoration(
-                          color: p.accent,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                    ],
-                    Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                        fontFamily: 'monospace',
-                        color: !connected
-                            ? p.muted
-                            : (active ? p.accent : p.text),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }
-
-          final (label, keyName, mods) = shortcuts[idx - stickyMods.length];
-          return InkWell(
-            borderRadius: BorderRadius.circular(8),
-            onTap: connected
-                ? () {
-                    HapticFeedback.selectionClick();
-                    final merged = <String>{...mods, ..._stickyModifiers}
-                        .toList();
-                    if (_stickyModifiers.isNotEmpty) {
-                      setState(() => _stickyModifiers.clear());
-                    }
-                    streamCtrl.sendRemoteKey(keyName, modifiers: merged);
-                  }
-                : null,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: p.panel,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: p.border),
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  fontFamily: 'monospace',
-                  color: connected ? p.text : p.muted,
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _screenPill({
-    required VibePalette p,
-    required String label,
-    required bool active,
-    Color? textColor,
-    IconData? icon,
-    VoidCallback? onTap,
-  }) {
-    final fg = active ? Colors.white : (textColor ?? p.text);
-    return InkWell(
-      borderRadius: BorderRadius.circular(999),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-        decoration: BoxDecoration(
-          color: active ? p.accent : p.panel,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: active ? p.accent : p.border),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              Icon(icon, size: 14, color: fg),
-              const SizedBox(width: 4),
-            ],
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: fg,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Rect _fitRect(Size box, double aspect) {
-    final boxAspect = box.width / math.max(1.0, box.height);
-    if (boxAspect > aspect) {
-      final h = box.height;
-      final w = h * aspect;
-      return Rect.fromLTWH((box.width - w) / 2, 0, w, h);
-    }
-    final w = box.width;
-    final h = w / math.max(0.01, aspect);
-    return Rect.fromLTWH(0, (box.height - h) / 2, w, h);
-  }
-
-  Widget _buildSnapshotViewer(
-    VibePalette p,
-    WindowContentState st,
-    WindowContentController ctrl,
-  ) {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF050811),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: p.border),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: st.snapshotBytes == null
-          ? Center(
-              child: Text(
-                '点击上方「刷新」抓取窗口快照\n轻触画面任意位置即可远程点击对应坐标',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: p.muted, fontSize: 13),
-              ),
-            )
-          : LayoutBuilder(
-              builder: (ctx, c) {
-                final box = Size(c.maxWidth, c.maxHeight);
-                return ZoomableViewport(
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: (d) {
-                      final r = _fitRect(box, st.snapshotAspectRatio);
-                      if (!r.contains(d.localPosition)) return;
-                      ctrl.sendSnapshotClick(
-                        xNorm: (d.localPosition.dx - r.left) / r.width,
-                        yNorm: (d.localPosition.dy - r.top) / r.height,
-                      );
-                    },
-                    child: Image.memory(
-                      st.snapshotBytes!,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                    ),
-                  ),
-                );
-              },
-            ),
-    );
-  }
-
-  Widget _buildWebRtcViewer(
-    VibePalette p,
-    RemoteStreamState st,
-    RemoteStreamController ctrl,
-  ) {
-    final panActive = _screenTouchMode != 'tap';
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF050811),
-        borderRadius: BorderRadius.circular(_screenImmersive ? 0 : 16),
-        border: _screenImmersive ? null : Border.all(color: p.border),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: LayoutBuilder(
-        builder: (ctx, c) {
-          final box = Size(c.maxWidth, c.maxHeight);
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              ZoomableViewport(
-                showControls: st.isVideoStreaming,
-                allowPan: !panActive,
-                allowScale: _screenTouchMode != 'trackpad',
-                child: TrackpadSurface(
-                  enabled: _screenTouchMode == 'trackpad' && st.isVideoStreaming,
-                  aspectRatio: st.aspectRatio,
-                  cursor: _trackpadCursor,
-                  sensitivity: _trackpadSensitivity,
-                  acceleration: _trackpadAcceleration,
-                  cursorColor: p.accent,
-                  onFeedback: (kind, pos) => _triggerScreenRipple(
-                    pos,
-                    switch (kind) {
-                      TrackpadFeedback.click => p.accent,
-                      TrackpadFeedback.doubleClick => p.success,
-                      TrackpadFeedback.rightClick => p.warning,
-                      TrackpadFeedback.dragStart => p.danger,
-                    },
-                  ),
-                  onPointer: (ev) => ctrl.sendPointer(
-                    action: ev.action,
-                    button: ev.button,
-                    xNorm: ev.xNorm,
-                    yNorm: ev.yNorm,
-                    deltaX: ev.deltaX,
-                    deltaY: ev.deltaY,
-                  ),
-                  child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapUp: (d) {
-                    if (!st.isVideoStreaming) return;
-                    final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') return;
-                    if (!r.contains(d.localPosition)) return;
-                    _triggerScreenRipple(d.localPosition, p.accent);
-                    ctrl.sendPointer(
-                      action: 'click',
-                      xNorm: (d.localPosition.dx - r.left) / r.width,
-                      yNorm: (d.localPosition.dy - r.top) / r.height,
-                    );
-                  },
-                  onDoubleTapDown: (d) {
-                    if (!st.isVideoStreaming) return;
-                    final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') return;
-                    if (!r.contains(d.localPosition)) return;
-                    _triggerScreenRipple(d.localPosition, p.success);
-                    ctrl.sendPointer(
-                      action: 'double_click',
-                      xNorm: (d.localPosition.dx - r.left) / r.width,
-                      yNorm: (d.localPosition.dy - r.top) / r.height,
-                    );
-                  },
-                  onLongPressStart: (d) {
-                    if (!st.isVideoStreaming) return;
-                    final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') return;
-                    if (!r.contains(d.localPosition)) return;
-                    HapticFeedback.mediumImpact();
-                    _triggerScreenRipple(d.localPosition, p.warning);
-                    ctrl.sendPointer(
-                      action: 'right_click',
-                      button: 'right',
-                      xNorm: (d.localPosition.dx - r.left) / r.width,
-                      yNorm: (d.localPosition.dy - r.top) / r.height,
-                    );
-                  },
-                  onSecondaryTapUp: (d) {
-                    if (!st.isVideoStreaming) return;
-                    final r = _fitRect(box, st.aspectRatio);
-                    if (_screenTouchMode == 'trackpad') return;
-                    if (!r.contains(d.localPosition)) return;
-                    _triggerScreenRipple(d.localPosition, p.warning);
-                    ctrl.sendPointer(
-                      action: 'right_click',
-                      button: 'right',
-                      xNorm: (d.localPosition.dx - r.left) / r.width,
-                      yNorm: (d.localPosition.dy - r.top) / r.height,
-                    );
-                  },
-                  onPanStart: panActive
-                      ? (d) {
-                          if (!st.isVideoStreaming) return;
-                          _scrollAccumX = 0.0;
-                          _scrollAccumY = 0.0;
-                          if (_screenTouchMode == 'drag') {
-                            final r = _fitRect(box, st.aspectRatio);
-                            if (!r.contains(d.localPosition)) return;
-                            _triggerScreenRipple(d.localPosition, p.accent);
-                            ctrl.sendPointer(
-                              action: 'down',
-                              xNorm: (d.localPosition.dx - r.left) / r.width,
-                              yNorm: (d.localPosition.dy - r.top) / r.height,
-                            );
-                          }
-                        }
-                      : null,
-                  onPanUpdate: panActive
-                      ? (d) {
-                          if (!st.isVideoStreaming) return;
-                          final r = _fitRect(box, st.aspectRatio);
-                          if (_screenTouchMode == 'trackpad') return;
-                          if (!r.contains(d.localPosition)) return;
-                          final xn = (d.localPosition.dx - r.left) / r.width;
-                          final yn = (d.localPosition.dy - r.top) / r.height;
-                          if (_screenTouchMode == 'drag') {
-                            final now = DateTime.now();
-                            if (now.difference(_lastDragMoveAt).inMilliseconds >=
-                                32) {
-                              _lastDragMoveAt = now;
-                              ctrl.sendPointer(
-                                action: 'move',
-                                xNorm: xn,
-                                yNorm: yn,
-                              );
-                            }
-                          } else if (_screenTouchMode == 'scroll') {
-                            _scrollAccumX += d.delta.dx;
-                            _scrollAccumY += d.delta.dy;
-                            const stepPx = 18.0;
-                            double stepX = 0.0;
-                            double stepY = 0.0;
-                            if (_scrollAccumY.abs() >= stepPx) {
-                              stepY = -(_scrollAccumY / stepPx)
-                                  .truncateToDouble();
-                              _scrollAccumY = _scrollAccumY.remainder(stepPx);
-                            }
-                            if (_scrollAccumX.abs() >= stepPx) {
-                              stepX = -(_scrollAccumX / stepPx)
-                                  .truncateToDouble();
-                              _scrollAccumX = _scrollAccumX.remainder(stepPx);
-                            }
-                            if (stepX != 0.0 || stepY != 0.0) {
-                              ctrl.sendPointer(
-                                action: 'scroll',
-                                xNorm: xn,
-                                yNorm: yn,
-                                deltaX: stepX,
-                                deltaY: stepY,
-                              );
-                            }
-                          }
-                        }
-                      : null,
-                  onPanEnd: panActive
-                      ? (d) {
-                          if (!st.isVideoStreaming ||
-                              _screenTouchMode != 'drag') {
-                            return;
-                          }
-                          ctrl.sendPointer(
-                            action: 'up',
-                            xNorm: 0.5,
-                            yNorm: 0.5,
-                          );
-                        }
-                      : null,
-                  onPanCancel: panActive
-                      ? () {
-                          if (!st.isVideoStreaming ||
-                              _screenTouchMode != 'drag') {
-                            return;
-                          }
-                          ctrl.sendPointer(
-                            action: 'up',
-                            xNorm: 0.5,
-                            yNorm: 0.5,
-                          );
-                        }
-                      : null,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      if (st.isVideoStreaming &&
-                          st.isWsVideo &&
-                          st.liveFrameBytes != null)
-                        Image.memory(
-                          st.liveFrameBytes!,
-                          fit: BoxFit.contain,
-                          gaplessPlayback: true,
-                        )
-                      else if (st.isVideoStreaming && !st.isWsVideo)
-                        RTCVideoView(
-                          ctrl.renderer,
-                          objectFit:
-                              RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                          filterQuality: FilterQuality.medium,
-                        )
-                      else
-                        Center(
-                          child: Text(
-                            st.phase == StreamPhase.starting
-                                ? (st.isWsVideo
-                                    ? '正在拉取实时画面 (WS 极速流)...'
-                                    : '正在连接 WebRTC 视频流...')
-                                : '点击上方「刷新」开启实时远程画面\n轻触=左键 · 双击=双击 · 长按=右键',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: p.muted, fontSize: 13),
-                          ),
-                        ),
-                      if (_tapRipplePos != null)
-                        Positioned(
-                          left: _tapRipplePos!.dx - 16,
-                          top: _tapRipplePos!.dy - 16,
-                          child: IgnorePointer(
-                            child: TweenAnimationBuilder<double>(
-                              key: ValueKey(_tapRippleSeq),
-                              tween: Tween(begin: 0.3, end: 1.35),
-                              duration: const Duration(milliseconds: 340),
-                              builder: (_, val, __) {
-                                final alpha =
-                                    (1.0 - ((val - 0.3) / 1.05)).clamp(0.0, 1.0);
-                                return Transform.scale(
-                                  scale: val,
-                                  child: Container(
-                                    width: 32,
-                                    height: 32,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: _tapRippleColor
-                                          .withValues(alpha: alpha * 0.25),
-                                      border: Border.all(
-                                        color: _tapRippleColor
-                                            .withValues(alpha: alpha * 0.9),
-                                        width: 2,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                ),
-              ),
-              if (_screenImmersive)
-                Positioned(
-                  right: 10,
-                  top: 10,
-                  child: Material(
-                    color: Colors.black.withValues(alpha: 0.62),
-                    borderRadius: BorderRadius.circular(999),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 3),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(
-                              _screenKeyboardOpen
-                                  ? Icons.keyboard_hide_rounded
-                                  : Icons.keyboard_rounded,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            onPressed: () {
-                              if (_screenKeyboardOpen) {
-                                _closeRemoteKeyboard();
-                              } else {
-                                _openRemoteKeyboard();
-                              }
-                            },
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(
-                              Icons.screen_rotation_rounded,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            onPressed: () => unawaited(
-                              _setScreenLandscape(!_screenLandscape),
-                            ),
-                          ),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(
-                              Icons.fullscreen_exit_rounded,
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            onPressed: () =>
-                                unawaited(_setScreenImmersive(false)),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _buildQuickAppStrip(
-    VibePalette p, {
-    required void Function(VoidCallback) sheetSetState,
-    required VoidCallback onDone,
-  }) {
-    final installed = sortIdeApps(_ideApps).where((a) => a.installed).toList();
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-      decoration: BoxDecoration(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.apps_rounded, size: 15, color: p.accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  '快捷启动 / 切换应用 (${installed.length})',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: p.text,
-                  ),
-                ),
-              ),
-              if (_loadingApps)
-                SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(strokeWidth: 1.6, color: p.accent),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            height: 36,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              itemCount: installed.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 7),
-              itemBuilder: (_, idx) {
-                final app = installed[idx];
-                final busy = _busyIdeId == app.id;
-                final dotColor = app.running
-                    ? (app.cdpActive || app.isCli ? p.success : p.warning)
-                    : p.muted;
-                final actionLabel = app.running ? '切换' : '启动';
-                return InkWell(
-                  borderRadius: BorderRadius.circular(10),
-                  onTap: busy
-                      ? null
-                      : () async {
-                          sheetSetState(() {});
-                          if (app.running) {
-                            onDone();
-                            await _focusIde(app);
-                          } else {
-                            await _launchIde(app, restart: false);
-                            sheetSetState(() {});
-                          }
-                        },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: app.running
-                          ? p.accent.withValues(alpha: 0.11)
-                          : p.panelAlt,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: app.running
-                            ? p.accent.withValues(alpha: 0.45)
-                            : p.border,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            color: dotColor,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Icon(ideIconFor(app.id), size: 15, color: p.text),
-                        const SizedBox(width: 5),
-                        Text(
-                          app.name,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: p.text,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          busy ? '...' : actionLabel,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: app.running ? p.accent : p.muted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-        ],
       ),
     );
   }

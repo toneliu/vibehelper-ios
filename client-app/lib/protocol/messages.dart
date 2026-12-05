@@ -1221,6 +1221,7 @@ class GetWindowContentMessage extends ProtocolMessage {
     this.knownBlockCount = 0,
     this.knownPrefixHash = '',
     this.knownLastHash = '',
+    this.knownSessionsHash = '',
     super.requestId,
     super.timestamp,
   });
@@ -1234,6 +1235,7 @@ class GetWindowContentMessage extends ProtocolMessage {
   final int knownBlockCount;
   final String knownPrefixHash;
   final String knownLastHash;
+  final String knownSessionsHash;
 
   @override
   String get type => 'get_window_content';
@@ -1251,6 +1253,8 @@ class GetWindowContentMessage extends ProtocolMessage {
         if (knownBlockCount > 0) 'known_block_count': knownBlockCount,
         if (knownPrefixHash.isNotEmpty) 'known_prefix_hash': knownPrefixHash,
         if (knownLastHash.isNotEmpty) 'known_last_hash': knownLastHash,
+        if (knownSessionsHash.isNotEmpty)
+          'known_sessions_hash': knownSessionsHash,
       };
 }
 
@@ -1278,6 +1282,7 @@ class WindowContentMessage extends ProtocolMessage {
     this.totalBlockCount = 0,
     this.syncPrefixHash = '',
     this.syncLastHash = '',
+    this.sessionsHash = '',
     this.elapsedMs = 0,
     this.note,
     super.requestId,
@@ -1306,6 +1311,7 @@ class WindowContentMessage extends ProtocolMessage {
   final int totalBlockCount;
   final String syncPrefixHash;
   final String syncLastHash;
+  final String sessionsHash;
   final int elapsedMs;
   final String? note;
 
@@ -1358,6 +1364,7 @@ class WindowContentMessage extends ProtocolMessage {
       totalBlockCount: (json['total_block_count'] as num?)?.toInt() ?? 0,
       syncPrefixHash: (json['sync_prefix_hash'] as String?) ?? '',
       syncLastHash: (json['sync_last_hash'] as String?) ?? '',
+      sessionsHash: (json['sessions_hash'] as String?) ?? '',
       elapsedMs: (json['elapsed_ms'] as num?)?.toInt() ?? 0,
       note: json['note'] as String?,
       requestId: json['request_id'] as String?,
@@ -1390,6 +1397,7 @@ class WindowContentMessage extends ProtocolMessage {
         'total_block_count': totalBlockCount,
         'sync_prefix_hash': syncPrefixHash,
         'sync_last_hash': syncLastHash,
+        if (sessionsHash.isNotEmpty) 'sessions_hash': sessionsHash,
         'elapsed_ms': elapsedMs,
         if (note != null) 'note': note,
       };

@@ -1044,6 +1044,14 @@ void openAppUpdateSheet(
                     ),
                   ),
                   const SizedBox(height: 8),
+                  if (!OverlayNotifier.isIOS) ...[
+                    FilledButton.icon(
+                      icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                      label: const Text('立即关闭旧进程以生效热更补丁'),
+                      onPressed: () => unawaited(ctrl.restartToApplyPatch()),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                 ],
                 if (dec != null && dec.isReinstall) ...[
                   if (!OverlayNotifier.isIOS)

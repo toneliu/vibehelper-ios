@@ -372,12 +372,18 @@ class ChatTurnCard extends StatefulWidget {
     this.onRunCode,
     this.hostHttpBase = '',
     this.hostToken = '',
+    this.highlightQuery = '',
+    this.isActiveSearchMatch = false,
+    this.onTapFileLink,
   });
 
   final DialogBlockItem block;
   final ValueChanged<String>? onRunCode;
   final String hostHttpBase;
   final String hostToken;
+  final String highlightQuery;
+  final bool isActiveSearchMatch;
+  final void Function(String rawTarget)? onTapFileLink;
 
   @override
   State<ChatTurnCard> createState() => _ChatTurnCardState();
@@ -387,6 +393,19 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
   bool _showThinking = false;
   bool _showTools = false;
   bool _showDiffs = false;
+
+  @override
+  void didUpdateWidget(covariant ChatTurnCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final q = widget.highlightQuery.trim().toLowerCase();
+    if (widget.isActiveSearchMatch &&
+        q.isNotEmpty &&
+        !_showThinking &&
+        !widget.block.text.toLowerCase().contains(q) &&
+        widget.block.thinking.toLowerCase().contains(q)) {
+      _showThinking = true;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -412,7 +431,10 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
                   bottomRight: Radius.circular(4),
                 ),
                 border: Border.all(
-                  color: p.accent.withValues(alpha: p.isDark ? 0.45 : 0.28),
+                  color: widget.isActiveSearchMatch
+                      ? p.warning
+                      : p.accent.withValues(alpha: p.isDark ? 0.45 : 0.28),
+                  width: widget.isActiveSearchMatch ? 1.8 : 1.0,
                 ),
               ),
               child: Column(
@@ -459,7 +481,12 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
                   if (b.attachments.isNotEmpty)
                     _buildAttachments(context, b),
                   if (b.text.isNotEmpty)
-                    VibeMarkdownView(data: b.text, baseColor: p.text),
+                    VibeMarkdownView(
+                      data: b.text,
+                      baseColor: p.text,
+                      highlightQuery: widget.highlightQuery,
+                      onTapFileLink: widget.onTapFileLink,
+                    ),
                 ],
               ),
             ),
@@ -476,7 +503,10 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
           decoration: BoxDecoration(
             color: p.aiCardBg,
             borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: p.border),
+            border: Border.all(
+              color: widget.isActiveSearchMatch ? p.warning : p.border,
+              width: widget.isActiveSearchMatch ? 1.8 : 1.0,
+            ),
             boxShadow: p.isDark
                 ? null
                 : [
@@ -624,6 +654,8 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
                       data: b.thinking,
                       baseFontSize: 12.5,
                       baseColor: p.muted,
+                      highlightQuery: widget.highlightQuery,
+                      onTapFileLink: widget.onTapFileLink,
                     ),
                   ),
               ],
@@ -777,6 +809,8 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
                   data: b.text,
                   baseColor: p.text,
                   onRunCode: widget.onRunCode,
+                  highlightQuery: widget.highlightQuery,
+                  onTapFileLink: widget.onTapFileLink,
                 ),
               ],
             ],
@@ -975,17 +1009,37 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
                 ),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
-                    item.filePath,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: p.codeText,
-                      fontFamily: 'monospace',
-                    ),
-                  ),
+                  child: (!isCmd &&
+                          widget.onTapFileLink != null &&
+                          item.filePath.trim().isNotEmpty)
+                      ? InkWell(
+                          onTap: () =>
+                              widget.onTapFileLink!(item.filePath.trim()),
+                          child: Text(
+                            item.filePath,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF93C5FD),
+                              fontFamily: 'monospace',
+                              decoration: TextDecoration.underline,
+                              decorationColor: Color(0xFF93C5FD),
+                            ),
+                          ),
+                        )
+                      : Text(
+                          item.filePath,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.codeText,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
                 ),
                 if (item.summary.isNotEmpty)
                   Text(

@@ -1,5 +1,9 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme.dart';
 
@@ -10,20 +14,30 @@ import '../../core/theme.dart';
 /// - Blockquotes & GitHub alerts (`> [!NOTE]`, `> [!TIP]`, `> [!WARNING]`, etc.)
 /// - Task checkboxes (`- [x]`, `- [ ]`), bullet lists, numbered lists
 /// - Inline code (`` `code` ``), bold (`**...**`), italic (`*...*`), strikethrough (`~~...~~`), links (`[label](url)`)
-class VibeMarkdownView extends StatelessWidget {
+/// - Optional in-chat search highlighting (`highlightQuery`) & tappable file links (`onTapFileLink`)
+class VibeMarkdownView extends StatefulWidget {
   const VibeMarkdownView({
     super.key,
     required this.data,
     this.baseFontSize = 14.0,
     this.baseColor,
     this.onRunCode,
+    this.highlightQuery = '',
+    this.onTapFileLink,
   });
 
   final String data;
   final double baseFontSize;
   final Color? baseColor;
   final ValueChanged<String>? onRunCode;
+  final String highlightQuery;
+  final void Function(String rawTarget)? onTapFileLink;
 
+  @override
+  State<VibeMarkdownView> createState() => _VibeMarkdownViewState();
+}
+
+class _VibeMarkdownViewState extends State<VibeMarkdownView> {
   static final RegExp _headerRe = RegExp(r'^(#{1,6})\s+(.*)$');
   static final RegExp _hrRe = RegExp(r'^(?:-{3,}|\*{3,}|_{3,})\s*$');
   static final RegExp _taskRe = RegExp(r'^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$');
@@ -35,12 +49,104 @@ class VibeMarkdownView extends StatelessWidget {
   static final RegExp _inlineRe = RegExp(
     r'(`[^`\n]+`)|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(~~[^~\n]+~~)|(\[[^\]\n]+\]\([^)\n]+\))|(\*[^*\n]+\*)',
   );
+  static final RegExp _lineSuffixRe =
+      RegExp(r'(?:#[Ll]\d+(?:-[Ll]?\d+)?|:\d+(?:-\d+|:\d+)?)$');
+  static const List<String> _codeFileExts = [
+    '.dart',
+    '.py',
+    '.ts',
+    '.tsx',
+    '.js',
+    '.jsx',
+    '.json',
+    '.yaml',
+    '.yml',
+    '.md',
+    '.sh',
+    '.html',
+    '.css',
+    '.kt',
+    '.swift',
+    '.rs',
+    '.go',
+    '.sql',
+    '.toml',
+  ];
+
+  final List<TapGestureRecognizer> _recognizers = [];
+
+  void _disposeRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  TapGestureRecognizer _newTapRecognizer(VoidCallback onTap) {
+    final rec = TapGestureRecognizer()..onTap = onTap;
+    _recognizers.add(rec);
+    return rec;
+  }
+
+  @override
+  void dispose() {
+    _disposeRecognizers();
+    super.dispose();
+  }
+
+  static bool _isExternalUrl(String url) {
+    final lower = url.toLowerCase();
+    return lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('mailto:') ||
+        lower.startsWith('tel:');
+  }
+
+  static bool _hasKnownFileExtension(String path) {
+    final lower = path.toLowerCase();
+    for (final ext in _codeFileExts) {
+      if (lower.endsWith(ext) && lower.length > ext.length) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _isTappableFileToken(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty || RegExp(r'\s').hasMatch(s)) return false;
+    if (_isExternalUrl(s)) return false;
+    if (s.startsWith('#') || s.startsWith('-')) return false;
+    if (s.toLowerCase().startsWith('file://')) return true;
+
+    final body = s.replaceFirst(_lineSuffixRe, '');
+    if (body.isEmpty) return false;
+    if (body.startsWith('//') ||
+        body.contains('(') ||
+        body.contains(')') ||
+        body.contains('=') ||
+        body.contains(';')) {
+      return false;
+    }
+    if (body.contains('/') && body.length >= 3) return true;
+    if (body.contains('\\') && body.length >= 3) return true;
+    return _hasKnownFileExtension(body);
+  }
+
+  static bool _isFileLinkUrl(String url) {
+    final s = url.trim();
+    if (s.isEmpty) return false;
+    if (s.toLowerCase().startsWith('file://')) return true;
+    if (_isExternalUrl(s) || s.startsWith('#')) return false;
+    return s.contains('/') || s.contains('\\') || _hasKnownFileExtension(s);
+  }
 
   @override
   Widget build(BuildContext context) {
+    _disposeRecognizers();
     final p = VibeTheme.paletteOf(context);
-    final resolvedBase = baseColor ?? p.text;
-    final text = data.replaceAll('\r\n', '\n').trim();
+    final resolvedBase = widget.baseColor ?? p.text;
+    final text = widget.data.replaceAll('\r\n', '\n').trim();
     if (text.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -193,11 +299,11 @@ class VibeMarkdownView extends StatelessWidget {
   Widget _buildHeading(
       VibePalette p, int level, String text, Color resolvedBase) {
     final size = switch (level) {
-      1 => baseFontSize + 4.5,
-      2 => baseFontSize + 3.0,
-      3 => baseFontSize + 1.6,
-      4 => baseFontSize + 0.8,
-      _ => baseFontSize,
+      1 => widget.baseFontSize + 4.5,
+      2 => widget.baseFontSize + 3.0,
+      3 => widget.baseFontSize + 1.6,
+      4 => widget.baseFontSize + 0.8,
+      _ => widget.baseFontSize,
     };
     final style = TextStyle(
       fontSize: size,
@@ -229,108 +335,115 @@ class VibeMarkdownView extends StatelessWidget {
   Widget _buildCodeBlock(
       BuildContext context, VibePalette p, String lang, String code) {
     final label = lang.isEmpty ? 'code' : lang;
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      decoration: BoxDecoration(
-        color: p.codeBg,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: p.codeHeaderBg,
-              borderRadius:
-                  const BorderRadius.vertical(top: Radius.circular(9)),
-              border: Border(bottom: BorderSide(color: p.border)),
-            ),
-            child: Row(
-              children: [
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: p.isDark ? p.accent : const Color(0xFF93C5FD),
-                    fontFamily: 'monospace',
+    final codeStyle = TextStyle(
+      fontSize: widget.baseFontSize - 1.2,
+      height: 1.48,
+      color: p.codeText,
+      fontFamily: 'monospace',
+    );
+    return RepaintBoundary(
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        decoration: BoxDecoration(
+          color: p.codeBg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: p.codeHeaderBg,
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(9)),
+                border: Border(bottom: BorderSide(color: p.border)),
+              ),
+              child: Row(
+                children: [
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: p.isDark ? p.accent : const Color(0xFF93C5FD),
+                      fontFamily: 'monospace',
+                    ),
                   ),
-                ),
-                const Spacer(),
-                if (onRunCode != null) ...[
+                  const Spacer(),
+                  if (widget.onRunCode != null) ...[
+                    InkWell(
+                      borderRadius: BorderRadius.circular(5),
+                      onTap: () => widget.onRunCode!(code),
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.terminal_rounded,
+                                size: 12, color: Color(0xFF4ADE80)),
+                            SizedBox(width: 3),
+                            Text(
+                              '注入远端',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: Color(0xFF4ADE80),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   InkWell(
                     borderRadius: BorderRadius.circular(5),
-                    onTap: () => onRunCode!(code),
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: code));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('已复制 $label 代码块'),
+                          duration: const Duration(milliseconds: 900),
+                        ),
+                      );
+                    },
                     child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                      padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.terminal_rounded,
-                              size: 12, color: Color(0xFF4ADE80)),
+                          Icon(Icons.copy_rounded,
+                              size: 12, color: Color(0xFF94A3B8)),
                           SizedBox(width: 3),
                           Text(
-                            '注入远端',
+                            '复制代码',
                             style: TextStyle(
-                              fontSize: 10.5,
-                              color: Color(0xFF4ADE80),
-                              fontWeight: FontWeight.w600,
-                            ),
+                                fontSize: 10.5, color: Color(0xFF94A3B8)),
                           ),
                         ],
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
                 ],
-                InkWell(
-                  borderRadius: BorderRadius.circular(5),
-                  onTap: () {
-                    Clipboard.setData(ClipboardData(text: code));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('已复制 $label 代码块'),
-                        duration: const Duration(milliseconds: 900),
-                      ),
-                    );
-                  },
-                  child: const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.copy_rounded,
-                            size: 12, color: Color(0xFF94A3B8)),
-                        SizedBox(width: 3),
-                        Text(
-                          '复制代码',
-                          style: TextStyle(
-                              fontSize: 10.5, color: Color(0xFF94A3B8)),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.all(10),
-            child: Text(
-              code,
-              style: TextStyle(
-                fontSize: baseFontSize - 1.2,
-                height: 1.48,
-                color: p.codeText,
-                fontFamily: 'monospace',
               ),
             ),
-          ),
-        ],
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.all(10),
+              child: widget.highlightQuery.trim().isEmpty
+                  ? Text(code, style: codeStyle)
+                  : Text.rich(
+                      TextSpan(
+                        style: codeStyle,
+                        children: _highlightText(code, codeStyle, p),
+                      ),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -444,7 +557,7 @@ class VibeMarkdownView extends StatelessWidget {
             child: Text(
               marker,
               style: TextStyle(
-                fontSize: baseFontSize,
+                fontSize: widget.baseFontSize,
                 height: 1.55,
                 fontWeight: FontWeight.w700,
                 color: p.accent,
@@ -476,42 +589,44 @@ class VibeMarkdownView extends StatelessWidget {
     final colCount =
         rows.fold<int>(1, (maxC, r) => r.length > maxC ? r.length : maxC);
 
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      decoration: BoxDecoration(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: p.border),
-      ),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Table(
-          defaultColumnWidth: const IntrinsicColumnWidth(),
-          border: TableBorder(
-            horizontalInside: BorderSide(color: p.border, width: 0.8),
-            verticalInside: BorderSide(color: p.border, width: 0.8),
+    return RepaintBoundary(
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        decoration: BoxDecoration(
+          color: p.panel,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: p.border),
+        ),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Table(
+            defaultColumnWidth: const IntrinsicColumnWidth(),
+            border: TableBorder(
+              horizontalInside: BorderSide(color: p.border, width: 0.8),
+              verticalInside: BorderSide(color: p.border, width: 0.8),
+            ),
+            children: List.generate(rows.length, (rIdx) {
+              final row = rows[rIdx];
+              final isHeader = rIdx == 0;
+              return TableRow(
+                decoration: isHeader ? BoxDecoration(color: p.panelAlt) : null,
+                children: List.generate(colCount, (cIdx) {
+                  final cell = cIdx < row.length ? row[cIdx] : '';
+                  return Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    child: _buildRichParagraph(
+                      p,
+                      cell,
+                      fontSize: widget.baseFontSize - 1.2,
+                      color: resolvedBase,
+                      fontWeight: isHeader ? FontWeight.w700 : FontWeight.w400,
+                    ),
+                  );
+                }),
+              );
+            }),
           ),
-          children: List.generate(rows.length, (rIdx) {
-            final row = rows[rIdx];
-            final isHeader = rIdx == 0;
-            return TableRow(
-              decoration: isHeader ? BoxDecoration(color: p.panelAlt) : null,
-              children: List.generate(colCount, (cIdx) {
-                final cell = cIdx < row.length ? row[cIdx] : '';
-                return Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  child: _buildRichParagraph(
-                    p,
-                    cell,
-                    fontSize: baseFontSize - 1.2,
-                    color: resolvedBase,
-                    fontWeight: isHeader ? FontWeight.w700 : FontWeight.w400,
-                  ),
-                );
-              }),
-            );
-          }),
         ),
       ),
     );
@@ -525,9 +640,9 @@ class VibeMarkdownView extends StatelessWidget {
     FontWeight? fontWeight,
   }) {
     final baseStyle = TextStyle(
-      fontSize: fontSize ?? baseFontSize,
+      fontSize: fontSize ?? widget.baseFontSize,
       height: 1.56,
-      color: color ?? baseColor ?? p.text,
+      color: color ?? widget.baseColor ?? p.text,
       fontWeight: fontWeight ?? FontWeight.w400,
     );
     return Text.rich(
@@ -538,6 +653,63 @@ class VibeMarkdownView extends StatelessWidget {
     );
   }
 
+  List<InlineSpan> _highlightText(
+    String text,
+    TextStyle? style,
+    VibePalette p, {
+    GestureRecognizer? recognizer,
+  }) {
+    final q = widget.highlightQuery.trim();
+    if (q.isEmpty || text.isEmpty) {
+      return [TextSpan(text: text, style: style, recognizer: recognizer)];
+    }
+
+    final qLower = q.toLowerCase();
+    final lower = text.toLowerCase();
+    final spans = <InlineSpan>[];
+    final highlightBg =
+        p.isDark ? const Color(0xFFCA8A04) : const Color(0xFFFEF08A);
+    final highlightFg = p.isDark ? Colors.white : const Color(0xFF18181B);
+    final matchStyle = (style ?? const TextStyle()).copyWith(
+      backgroundColor: highlightBg,
+      color: highlightFg,
+      fontWeight: FontWeight.w700,
+    );
+
+    int pos = 0;
+    while (pos < text.length) {
+      final hit = lower.indexOf(qLower, pos);
+      if (hit < 0) {
+        spans.add(
+          TextSpan(
+            text: text.substring(pos),
+            style: style,
+            recognizer: recognizer,
+          ),
+        );
+        break;
+      }
+      if (hit > pos) {
+        spans.add(
+          TextSpan(
+            text: text.substring(pos, hit),
+            style: style,
+            recognizer: recognizer,
+          ),
+        );
+      }
+      spans.add(
+        TextSpan(
+          text: text.substring(hit, hit + q.length),
+          style: matchStyle,
+          recognizer: recognizer,
+        ),
+      );
+      pos = hit + q.length;
+    }
+    return spans;
+  }
+
   List<InlineSpan> _parseInlineSpans(
       VibePalette p, String input, TextStyle baseStyle) {
     final spans = <InlineSpan>[];
@@ -545,29 +717,32 @@ class VibeMarkdownView extends StatelessWidget {
 
     for (final match in _inlineRe.allMatches(input)) {
       if (match.start > lastEnd) {
-        spans.add(TextSpan(text: input.substring(lastEnd, match.start)));
+        spans.addAll(
+          _highlightText(input.substring(lastEnd, match.start), baseStyle, p),
+        );
       }
       final token = match.group(0)!;
 
       if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
         final code = token.substring(1, token.length - 1);
-        spans.add(
-          TextSpan(
-            text: ' $code ',
-            style: baseStyle.copyWith(
-              fontFamily: 'monospace',
-              fontSize: (baseStyle.fontSize ?? 14) - 1.0,
-              color: p.inlineCodeText,
-              backgroundColor: p.inlineCodeBg,
-            ),
-          ),
+        final isFile = widget.onTapFileLink != null && _isTappableFileToken(code);
+        final codeStyle = baseStyle.copyWith(
+          fontFamily: 'monospace',
+          fontSize: (baseStyle.fontSize ?? 14) - 1.0,
+          color: isFile ? p.accent : p.inlineCodeText,
+          backgroundColor: p.inlineCodeBg,
+          decoration: isFile ? TextDecoration.underline : null,
+          decorationColor: isFile ? p.accent.withValues(alpha: 0.7) : null,
         );
+        final rec =
+            isFile ? _newTapRecognizer(() => widget.onTapFileLink!(code)) : null;
+        spans.addAll(_highlightText(' $code ', codeStyle, p, recognizer: rec));
       } else if ((token.startsWith('**') && token.endsWith('**')) ||
           (token.startsWith('__') && token.endsWith('__'))) {
         final inner = token.substring(2, token.length - 2);
         final boldStyle = baseStyle.copyWith(
           fontWeight: FontWeight.w700,
-          color: baseColor == null ? p.text : baseStyle.color,
+          color: widget.baseColor == null ? p.text : baseStyle.color,
         );
         spans.add(
           TextSpan(
@@ -577,47 +752,49 @@ class VibeMarkdownView extends StatelessWidget {
         );
       } else if (token.startsWith('~~') && token.endsWith('~~')) {
         final inner = token.substring(2, token.length - 2);
-        spans.add(
-          TextSpan(
-            text: inner,
-            style: baseStyle.copyWith(
-              decoration: TextDecoration.lineThrough,
-              color: p.muted,
-            ),
-          ),
+        final strikeStyle = baseStyle.copyWith(
+          decoration: TextDecoration.lineThrough,
+          color: p.muted,
         );
+        spans.addAll(_highlightText(inner, strikeStyle, p));
       } else if (token.startsWith('[') && token.contains('](')) {
         final closeBracket = token.indexOf('](');
         final label = token.substring(1, closeBracket);
-        spans.add(
-          TextSpan(
-            text: label,
-            style: baseStyle.copyWith(
-              color: p.accent,
-              decoration: TextDecoration.underline,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+        final url = token.substring(closeBracket + 2, token.length - 1).trim();
+        TapGestureRecognizer? rec;
+        if (_isFileLinkUrl(url)) {
+          if (widget.onTapFileLink != null) {
+            rec = _newTapRecognizer(() => widget.onTapFileLink!(url));
+          }
+        } else if (_isExternalUrl(url)) {
+          rec = _newTapRecognizer(() {
+            final uri = Uri.tryParse(url);
+            if (uri != null) {
+              unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
+            }
+          });
+        }
+        final linkStyle = baseStyle.copyWith(
+          color: p.accent,
+          decoration: TextDecoration.underline,
+          fontWeight: FontWeight.w600,
         );
+        spans.addAll(_highlightText(label, linkStyle, p, recognizer: rec));
       } else if (token.startsWith('*') &&
           token.endsWith('*') &&
           token.length >= 2) {
         final inner = token.substring(1, token.length - 1);
-        spans.add(
-          TextSpan(
-            text: inner,
-            style: baseStyle.copyWith(fontStyle: FontStyle.italic),
-          ),
-        );
+        final italicStyle = baseStyle.copyWith(fontStyle: FontStyle.italic);
+        spans.addAll(_highlightText(inner, italicStyle, p));
       } else {
-        spans.add(TextSpan(text: token));
+        spans.addAll(_highlightText(token, baseStyle, p));
       }
 
       lastEnd = match.end;
     }
 
     if (lastEnd < input.length) {
-      spans.add(TextSpan(text: input.substring(lastEnd)));
+      spans.addAll(_highlightText(input.substring(lastEnd), baseStyle, p));
     }
 
     return spans;
