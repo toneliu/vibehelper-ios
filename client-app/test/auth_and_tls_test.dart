@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vibehelper_client/core/app_settings.dart';
-import 'package:vibehelper_client/core/device_traits.dart';
 import 'package:vibehelper_client/core/pinned_http_client.dart';
 import 'package:vibehelper_client/features/connection/connection_controller.dart';
 import 'package:vibehelper_client/features/mobile/host_security_sheet.dart';
@@ -73,9 +72,9 @@ void main() {
   });
 
   group('DeviceTraits & Device Presence', () {
-    test('inferAppleModelFromScreen & suggestedDeviceName work accurately', () {
+    test('inferAppleModelFromScreen & resolveSuggestedDeviceName work accurately', () {
       expect(
-        DeviceTraitsCollector.inferAppleModelFromScreen(
+        inferAppleModelFromScreen(
           shortPx: 1206,
           longPx: 2622,
           shortLogical: 402,
@@ -83,7 +82,15 @@ void main() {
         'iPhone 16 Pro',
       );
       expect(
-        DeviceTraitsCollector.inferAppleModelFromScreen(
+        inferAppleModelFromScreen(
+          shortPx: 960,
+          longPx: 2079,
+          shortLogical: 320,
+        ),
+        'iPhone (放大视图 960×2079)',
+      );
+      expect(
+        inferAppleModelFromScreen(
           shortPx: 1668,
           longPx: 2420,
           shortLogical: 834,
@@ -91,18 +98,20 @@ void main() {
         'iPad Pro 11" (M4)',
       );
 
-      const traits = ClientDeviceTraits(
-        model: 'iPhone 16 Pro',
-        osVersion: 'iOS 18.3 (22D72)',
-        screen: '402x874 @3.0x (1206x2622)',
-        hostname: 'my-iphone',
-        locale: 'zh-Hans-CN · CST',
-        appVersion: 'v0.7.51+51',
-        installId: 'A3F9-82C1',
-      );
-      expect(traits.suggestedDeviceName('VibeHelper Client'), 'iPhone 16 Pro');
-      expect(traits.suggestedDeviceName('主力机'), '主力机');
-      final hdr = traits.toBase64Header();
+      final traits = <String, String>{
+        'model': 'iPhone 16 Pro',
+        'os_version': 'iOS 18.3 (22D72)',
+        'screen': '402x874 @3.0x (1206x2622)',
+        'hostname': 'my-iphone',
+        'locale': 'zh-Hans-CN · CST',
+        'app_version': 'v0.7.51+51',
+        'install_id': 'A3F9-82C1',
+      };
+      expect(resolveSuggestedDeviceName('VibeHelper Client', traits), 'iPhone 16 Pro');
+      expect(resolveSuggestedDeviceName('iPhone / iPad', traits), 'iPhone 16 Pro');
+      expect(resolveSuggestedDeviceName('Android Mobile', traits), 'iPhone 16 Pro');
+      expect(resolveSuggestedDeviceName('主力机', traits), '主力机');
+      final hdr = encodeDeviceTraitsHeader(traits);
       final decoded = jsonDecode(
         utf8.decode(base64Url.decode(base64Url.normalize(hdr))),
       ) as Map<String, dynamic>;
@@ -156,44 +165,54 @@ void main() {
     testWidgets('HostSecurityPage renders 本机, 在线/离线, trait chips and 最后在线',
         (tester) async {
       final nowUtc = DateTime.now().toUtc();
-      final status = HostSecurityStatus(
-        authRequired: true,
-        currentDeviceId: 'dev-me',
-        devices: [
-          AuthorizedDeviceItem(
-            id: 'dev-me',
-            name: 'iPhone 16 Pro',
-            platform: 'ios',
-            createdAt: nowUtc.subtract(const Duration(hours: 4)).toIso8601String(),
-            lastUsedAt: nowUtc.toIso8601String(),
-            lastIp: '192.168.1.88',
-            online: true,
-            wsConnections: 1,
-            networkScope: 'lan',
-            model: 'iPhone 16 Pro',
-            osVersion: 'iOS 18.3 (22D72)',
-            screen: '402x874 @3.0x (1206x2622)',
-            appVersion: 'v0.7.51+51',
-            installId: 'A3F9-82C1',
-            authMethod: 'pairing_code',
-          ),
-          AuthorizedDeviceItem(
-            id: 'dev-other',
-            name: '备用安卓机',
-            platform: 'android',
-            createdAt: nowUtc.subtract(const Duration(days: 2)).toIso8601String(),
-            lastUsedAt: nowUtc.subtract(const Duration(minutes: 15)).toIso8601String(),
-            lastIp: '100.80.1.9',
-            online: false,
-            wsConnections: 0,
-            networkScope: 'tailscale',
-            model: 'Xiaomi 14 Pro',
-            osVersion: 'Android 15 (API 35)',
-            installId: 'B91E-04D2',
-            authMethod: 'master_password',
-            nameCustomized: true,
-          ),
-        ],
+      final status = withSecurityCurrentDeviceId(
+        HostSecurityStatus(
+          authRequired: true,
+          devices: [
+            withAuthorizedDeviceTraits(
+              AuthorizedDeviceItem(
+                id: 'dev-me',
+                name: 'iPhone 16 Pro',
+                platform: 'ios',
+                createdAt: nowUtc.subtract(const Duration(hours: 4)).toIso8601String(),
+                lastUsedAt: nowUtc.toIso8601String(),
+                lastIp: '192.168.1.88',
+              ),
+              const {
+                'online': true,
+                'ws_connections': 1,
+                'network_scope': 'lan',
+                'model': 'iPhone 16 Pro',
+                'os_version': 'iOS 18.3 (22D72)',
+                'screen': '402x874 @3.0x (1206x2622)',
+                'app_version': 'v0.7.51+51',
+                'install_id': 'A3F9-82C1',
+                'auth_method': 'pairing_code',
+              },
+            ),
+            withAuthorizedDeviceTraits(
+              AuthorizedDeviceItem(
+                id: 'dev-other',
+                name: '备用安卓机',
+                platform: 'android',
+                createdAt: nowUtc.subtract(const Duration(days: 2)).toIso8601String(),
+                lastUsedAt: nowUtc.subtract(const Duration(minutes: 15)).toIso8601String(),
+                lastIp: '100.80.1.9',
+              ),
+              const {
+                'online': false,
+                'ws_connections': 0,
+                'network_scope': 'tailscale',
+                'model': 'Xiaomi 14 Pro',
+                'os_version': 'Android 15 (API 35)',
+                'install_id': 'B91E-04D2',
+                'auth_method': 'master_password',
+                'name_customized': true,
+              },
+            ),
+          ],
+        ),
+        'dev-me',
       );
 
       await tester.pumpWidget(

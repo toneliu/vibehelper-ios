@@ -1,15 +1,332 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/app_build_info.dart';
 import '../../core/app_settings.dart';
-import '../../core/device_traits.dart';
 import '../../core/pinned_http_client.dart';
 import '../../core/vibe_socket_client.dart';
 import '../../protocol/messages.dart';
 import '../reader/window_content_controller.dart';
+
+const String _vhInstallIdPrefKey = 'vh_client_install_id';
+const Set<String> _genericClientDeviceNames = {
+  '',
+  'vibehelper client',
+  'vibehelper',
+  'mobile device',
+  'iphone / ipad',
+  'android mobile',
+  'iphone',
+  'ipad',
+  'android',
+  '未命名设备',
+  'unknown',
+};
+
+Map<String, String>? _cachedDeviceTraits;
+final Expando<Map<String, dynamic>> _authorizedDeviceExtra =
+    Expando<Map<String, dynamic>>('_authorizedDeviceExtra');
+final Expando<String> _securityCurrentDeviceExpando =
+    Expando<String>('_securityCurrentDeviceId');
+
+@visibleForTesting
+void resetDeviceTraitsCacheForTest() {
+  _cachedDeviceTraits = null;
+}
+
+String _randomDeviceInstallId() {
+  final rng = Random.secure();
+  String hex4() =>
+      rng.nextInt(0x10000).toRadixString(16).toUpperCase().padLeft(4, '0');
+  return '${hex4()}-${hex4()}';
+}
+
+Future<String> _getOrCreateDeviceInstallId() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final existing = (prefs.getString(_vhInstallIdPrefKey) ?? '').trim();
+    if (existing.isNotEmpty) return existing;
+    final generated = _randomDeviceInstallId();
+    await prefs.setString(_vhInstallIdPrefKey, generated);
+    return generated;
+  } catch (_) {
+    return _randomDeviceInstallId();
+  }
+}
+
+/// Infers an Apple hardware family label from physical & logical screen dimensions.
+String inferAppleModelFromScreen({
+  required int shortPx,
+  required int longPx,
+  required int shortLogical,
+}) {
+  final isIpad = shortLogical >= 600;
+  if (isIpad) {
+    return switch ((shortPx, longPx)) {
+      (2064, 2752) => 'iPad Pro 13"',
+      (2048, 2732) => 'iPad Pro 12.9" / Air 13"',
+      (1668, 2420) => 'iPad Pro 11" (M4)',
+      (1668, 2388) => 'iPad Pro 11"',
+      (1640, 2360) => 'iPad Air / iPad 10.9"',
+      (1620, 2160) => 'iPad 10.2"',
+      (1536, 2048) => 'iPad / iPad mini',
+      (1488, 2266) => 'iPad mini',
+      _ => shortLogical > 0 ? 'iPad (${shortLogical}pt)' : 'iPad',
+    };
+  }
+  return switch ((shortPx, longPx)) {
+    (1320, 2868) => 'iPhone 16 Pro Max',
+    (1206, 2622) => 'iPhone 16 Pro',
+    (1290, 2796) => 'iPhone 15/16 Plus · 14/15 Pro Max',
+    (1179, 2556) => 'iPhone 15/16 · 14/15 Pro',
+    (1284, 2778) => 'iPhone 12/13 Pro Max · 14 Plus',
+    (1170, 2532) => 'iPhone 12/13/14 · 13/14 Pro',
+    (1080, 2340) => 'iPhone 12/13 mini',
+    (960, 2079) => 'iPhone (放大视图 960×2079)',
+    (1242, 2688) => 'iPhone XS Max / 11 Pro Max',
+    (828, 1792) => 'iPhone XR / 11',
+    (1125, 2436) => 'iPhone X / XS / 11 Pro',
+    (750, 1334) => 'iPhone SE',
+    _ => shortPx > 0 ? 'iPhone ($shortPx×$longPx)' : 'iPhone',
+  };
+}
+
+String _formatAppleOsVersion(String raw, {required bool isIpad}) {
+  final prefix = isIpad ? 'iPadOS' : 'iOS';
+  final match = RegExp(
+    r'Version\s+([0-9.]+)\s*\(Build\s+([^)]+)\)',
+    caseSensitive: false,
+  ).firstMatch(raw);
+  if (match != null) {
+    return '$prefix ${match.group(1)} (${match.group(2)})';
+  }
+  final cleaned = raw.trim();
+  if (cleaned.isEmpty) return prefix;
+  return cleaned.startsWith(prefix) ? cleaned : '$prefix $cleaned';
+}
+
+Map<String, String> parseAndroidGetpropOutput(String raw) {
+  final result = <String, String>{};
+  final lineRe = RegExp(r'^\[([^\]]+)\]: \[(.*)\]$');
+  for (final line in raw.split('\n')) {
+    final m = lineRe.firstMatch(line.trim());
+    if (m != null) {
+      final val = m.group(2)!.trim();
+      if (val.isNotEmpty) {
+        result[m.group(1)!] = val;
+      }
+    }
+  }
+  return result;
+}
+
+(String, String) _parseAndroidDeviceProps(
+  Map<String, String> props,
+  String fallbackOsVersion,
+) {
+  final market = props['ro.product.marketname'] ??
+      props['ro.vendor.oplus.market.name'] ??
+      props['ro.config.marketing_name'] ??
+      props['ro.vivo.market.name'] ??
+      '';
+  final brand =
+      (props['ro.product.brand'] ?? props['ro.product.manufacturer'] ?? '')
+          .trim();
+  final rawModel = (props['ro.product.model'] ?? '').trim();
+
+  var model = '';
+  if (market.isNotEmpty) {
+    model = (rawModel.isNotEmpty &&
+            !market.toLowerCase().contains(rawModel.toLowerCase()))
+        ? '$market ($rawModel)'
+        : market;
+  } else if (rawModel.isNotEmpty) {
+    if (brand.isNotEmpty &&
+        !rawModel.toLowerCase().startsWith(brand.toLowerCase())) {
+      final niceBrand = brand.length <= 3
+          ? brand.toUpperCase()
+          : '${brand[0].toUpperCase()}${brand.substring(1)}';
+      model = '$niceBrand $rawModel';
+    } else {
+      model = rawModel;
+    }
+  } else if (brand.isNotEmpty) {
+    model = brand;
+  }
+
+  final rel = (props['ro.build.version.release'] ?? '').trim();
+  final sdk = (props['ro.build.version.sdk'] ?? '').trim();
+  final miOs = (props['ro.mi.os.version.name'] ?? '').trim();
+  final oplusOs = (props['ro.build.version.oplusrom'] ?? '').trim();
+
+  final osParts = <String>[
+    if (rel.isNotEmpty) 'Android $rel' else 'Android',
+    if (sdk.isNotEmpty) '(API $sdk)',
+    if (miOs.isNotEmpty) '· $miOs' else if (oplusOs.isNotEmpty) '· $oplusOs',
+  ];
+  final osVer = osParts.length > 1
+      ? osParts.join(' ')
+      : (fallbackOsVersion.trim().isNotEmpty
+          ? fallbackOsVersion.trim()
+          : 'Android');
+
+  return (model, osVer);
+}
+
+String encodeDeviceTraitsHeader(Map<String, String> traits) =>
+    base64Url.encode(utf8.encode(jsonEncode(traits)));
+
+String resolveSuggestedDeviceName(
+  String configuredName,
+  Map<String, String> traits,
+) {
+  final clean = configuredName.trim();
+  if (clean.isNotEmpty &&
+      !_genericClientDeviceNames.contains(clean.toLowerCase())) {
+    return clean;
+  }
+  final model = (traits['model'] ?? '').trim();
+  if (model.isNotEmpty) return model;
+  final hostname = (traits['hostname'] ?? '').trim();
+  if (hostname.isNotEmpty) return hostname;
+  return clean.isNotEmpty ? clean : 'Mobile Device';
+}
+
+Future<Map<String, String>> collectClientDeviceTraits() async {
+  var screen = '';
+  var shortPx = 0;
+  var longPx = 0;
+  var shortLogical = 0;
+  var localeTag = '';
+
+  try {
+    final dispatcher = WidgetsBinding.instance.platformDispatcher;
+    localeTag = dispatcher.locale.toLanguageTag();
+    final views = dispatcher.views;
+    if (views.isNotEmpty) {
+      final view = views.first;
+      final physW = view.physicalSize.width.round();
+      final physH = view.physicalSize.height.round();
+      final dpr = view.devicePixelRatio > 0 ? view.devicePixelRatio : 1.0;
+      if (physW > 0 && physH > 0) {
+        shortPx = min(physW, physH);
+        longPx = max(physW, physH);
+        final logW = (physW / dpr).round();
+        final logH = (physH / dpr).round();
+        shortLogical = min(logW, logH);
+        final longLogical = max(logW, logH);
+        final dprStr = (dpr - dpr.roundToDouble()).abs() < 0.05
+            ? dpr.toStringAsFixed(1)
+            : dpr.toStringAsFixed(2);
+        screen = '${shortLogical}x$longLogical @${dprStr}x (${shortPx}x$longPx)';
+      }
+    }
+  } catch (_) {}
+
+  final cached = _cachedDeviceTraits;
+  if (cached != null &&
+      ((cached['screen'] ?? '').isNotEmpty || screen.isEmpty)) {
+    return cached;
+  }
+
+  final installId = await _getOrCreateDeviceInstallId();
+  var hostname = '';
+  if (!kIsWeb) {
+    try {
+      final rawHost = Platform.localHostname.trim();
+      if (rawHost.isNotEmpty && rawHost.toLowerCase() != 'localhost') {
+        hostname = rawHost;
+      }
+    } catch (_) {}
+  }
+
+  final tz = DateTime.now().timeZoneName.trim();
+  final locale = [
+    if (localeTag.isNotEmpty) localeTag,
+    if (tz.isNotEmpty) tz,
+  ].join(' · ');
+
+  final appVersion =
+      'v${AppBuildInfo.appVersion}+${AppBuildInfo.buildNumber}'
+      '${AppBuildInfo.buildId.isNotEmpty && AppBuildInfo.buildId != 'local' ? ' (${AppBuildInfo.buildId})' : ''}';
+
+  var model = '';
+  var osVersion = '';
+
+  if (!kIsWeb && Platform.isAndroid) {
+    try {
+      final proc = await Process.run('getprop', const [])
+          .timeout(const Duration(milliseconds: 600));
+      if (proc.exitCode == 0 && proc.stdout is String) {
+        final (m, ov) = _parseAndroidDeviceProps(
+          parseAndroidGetpropOutput(proc.stdout as String),
+          Platform.operatingSystemVersion,
+        );
+        model = m;
+        osVersion = ov;
+      }
+    } catch (_) {}
+    if (model.isEmpty) model = 'Android 设备';
+    if (osVersion.isEmpty) osVersion = 'Android';
+  } else if (!kIsWeb && Platform.isIOS) {
+    final isIpad = shortLogical >= 600;
+    model = inferAppleModelFromScreen(
+      shortPx: shortPx,
+      longPx: longPx,
+      shortLogical: shortLogical,
+    );
+    osVersion = _formatAppleOsVersion(
+      Platform.operatingSystemVersion,
+      isIpad: isIpad,
+    );
+  } else if (!kIsWeb) {
+    final osLabel = switch (Platform.operatingSystem) {
+      'macos' => 'macOS',
+      'windows' => 'Windows',
+      'linux' => 'Linux',
+      final other => other,
+    };
+    model = hostname.isNotEmpty ? '$osLabel ($hostname)' : osLabel;
+    final rawOs = Platform.operatingSystemVersion.trim();
+    osVersion =
+        rawOs.isNotEmpty ? '$osLabel · ${rawOs.split('\n').first}' : osLabel;
+  }
+
+  final out = <String, String>{
+    if (model.isNotEmpty) 'model': model,
+    if (osVersion.isNotEmpty) 'os_version': osVersion,
+    if (screen.isNotEmpty) 'screen': screen,
+    if (hostname.isNotEmpty) 'hostname': hostname,
+    if (locale.isNotEmpty) 'locale': locale,
+    if (appVersion.isNotEmpty) 'app_version': appVersion,
+    if (installId.isNotEmpty) 'install_id': installId,
+  };
+  _cachedDeviceTraits = out;
+  return out;
+}
+
+AuthorizedDeviceItem withAuthorizedDeviceTraits(
+  AuthorizedDeviceItem item,
+  Map<String, dynamic> extra,
+) {
+  _authorizedDeviceExtra[item] = Map<String, dynamic>.from(extra);
+  return item;
+}
+
+HostSecurityStatus withSecurityCurrentDeviceId(
+  HostSecurityStatus status,
+  String currentDeviceId,
+) {
+  _securityCurrentDeviceExpando[status] = currentDeviceId;
+  return status;
+}
 
 class UploadFileResult {
   const UploadFileResult({
@@ -315,19 +632,6 @@ class AuthorizedDeviceItem {
     this.lastUsedAt = '',
     this.lastIp = '',
     this.revoked = false,
-    this.online = false,
-    this.wsConnections = 0,
-    this.networkScope = '',
-    this.model = '',
-    this.osVersion = '',
-    this.screen = '',
-    this.hostname = '',
-    this.locale = '',
-    this.appVersion = '',
-    this.installId = '',
-    this.authMethod = '',
-    this.tokenHint = '',
-    this.nameCustomized = false,
   });
 
   final String id;
@@ -337,43 +641,39 @@ class AuthorizedDeviceItem {
   final String lastUsedAt;
   final String lastIp;
   final bool revoked;
-  final bool online;
-  final int wsConnections;
-  final String networkScope;
-  final String model;
-  final String osVersion;
-  final String screen;
-  final String hostname;
-  final String locale;
-  final String appVersion;
-  final String installId;
-  final String authMethod;
-  final String tokenHint;
-  final bool nameCustomized;
 
   factory AuthorizedDeviceItem.fromJson(Map<String, dynamic> json) =>
-      AuthorizedDeviceItem(
-        id: (json['id'] as String?) ?? '',
-        name: (json['name'] as String?) ?? '未命名设备',
-        platform: (json['platform'] as String?) ?? 'unknown',
-        createdAt: (json['created_at'] as String?) ?? '',
-        lastUsedAt: (json['last_used_at'] as String?) ?? '',
-        lastIp: (json['last_ip'] as String?) ?? '',
-        revoked: (json['revoked'] as bool?) ?? false,
-        online: (json['online'] as bool?) ?? false,
-        wsConnections: (json['ws_connections'] as num?)?.toInt() ?? 0,
-        networkScope: (json['network_scope'] as String?) ?? '',
-        model: (json['model'] as String?) ?? '',
-        osVersion: (json['os_version'] as String?) ?? '',
-        screen: (json['screen'] as String?) ?? '',
-        hostname: (json['hostname'] as String?) ?? '',
-        locale: (json['locale'] as String?) ?? '',
-        appVersion: (json['app_version'] as String?) ?? '',
-        installId: (json['install_id'] as String?) ?? '',
-        authMethod: (json['auth_method'] as String?) ?? '',
-        tokenHint: (json['token_hint'] as String?) ?? '',
-        nameCustomized: (json['name_customized'] as bool?) ?? false,
+      withAuthorizedDeviceTraits(
+        AuthorizedDeviceItem(
+          id: (json['id'] as String?) ?? '',
+          name: (json['name'] as String?) ?? '未命名设备',
+          platform: (json['platform'] as String?) ?? 'unknown',
+          createdAt: (json['created_at'] as String?) ?? '',
+          lastUsedAt: (json['last_used_at'] as String?) ?? '',
+          lastIp: (json['last_ip'] as String?) ?? '',
+          revoked: (json['revoked'] as bool?) ?? false,
+        ),
+        json,
       );
+}
+
+extension AuthorizedDeviceItemTraits on AuthorizedDeviceItem {
+  Map<String, dynamic> get _extra =>
+      _authorizedDeviceExtra[this] ?? const <String, dynamic>{};
+
+  bool get online => (_extra['online'] as bool?) ?? false;
+  int get wsConnections => (_extra['ws_connections'] as num?)?.toInt() ?? 0;
+  String get networkScope => (_extra['network_scope'] as String?) ?? '';
+  String get model => (_extra['model'] as String?) ?? '';
+  String get osVersion => (_extra['os_version'] as String?) ?? '';
+  String get screen => (_extra['screen'] as String?) ?? '';
+  String get hostname => (_extra['hostname'] as String?) ?? '';
+  String get locale => (_extra['locale'] as String?) ?? '';
+  String get appVersion => (_extra['app_version'] as String?) ?? '';
+  String get installId => (_extra['install_id'] as String?) ?? '';
+  String get authMethod => (_extra['auth_method'] as String?) ?? '';
+  String get tokenHint => (_extra['token_hint'] as String?) ?? '';
+  bool get nameCustomized => (_extra['name_customized'] as bool?) ?? false;
 }
 
 class HostSecurityStatus {
@@ -392,7 +692,6 @@ class HostSecurityStatus {
     this.activePairExpiresInS = 0,
     this.devices = const [],
     this.error,
-    this.currentDeviceId = '',
   });
 
   final bool authRequired;
@@ -409,33 +708,41 @@ class HostSecurityStatus {
   final int activePairExpiresInS;
   final List<AuthorizedDeviceItem> devices;
   final String? error;
-  final String currentDeviceId;
 
   factory HostSecurityStatus.fromJson(Map<String, dynamic> json) {
     final rawDevs = (json['devices'] as List<dynamic>?) ?? const [];
     final rawSans = (json['tls_extra_sans'] as List<dynamic>?) ?? const [];
     final pair = json['active_pairing_code'];
     final pairMap = pair is Map<String, dynamic> ? pair : null;
-    return HostSecurityStatus(
-      authRequired: (json['auth_required'] as bool?) ?? false,
-      requireAuth: (json['require_auth'] as bool?) ?? false,
-      hasMasterPassword: (json['has_master_password'] as bool?) ?? false,
-      hasLegacyToken: (json['has_legacy_token'] as bool?) ?? false,
-      tlsEnabled: (json['tls_enabled'] as bool?) ?? false,
-      tlsCertSha256: (json['tls_cert_sha256'] as String?) ?? '',
-      tlsCertMode: (json['tls_cert_mode'] as String?) ?? 'self_signed',
-      tlsCertFile: (json['tls_cert_file'] as String?) ?? '',
-      tlsKeyFile: (json['tls_key_file'] as String?) ?? '',
-      tlsExtraSans: rawSans.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
-      activePairCode: (pairMap?['code'] as String?) ?? '',
-      activePairExpiresInS: (pairMap?['expires_in_s'] as num?)?.toInt() ?? 0,
-      devices: rawDevs
-          .whereType<Map<String, dynamic>>()
-          .map(AuthorizedDeviceItem.fromJson)
-          .toList(),
-      currentDeviceId: (json['current_device_id'] as String?) ?? '',
+    return withSecurityCurrentDeviceId(
+      HostSecurityStatus(
+        authRequired: (json['auth_required'] as bool?) ?? false,
+        requireAuth: (json['require_auth'] as bool?) ?? false,
+        hasMasterPassword: (json['has_master_password'] as bool?) ?? false,
+        hasLegacyToken: (json['has_legacy_token'] as bool?) ?? false,
+        tlsEnabled: (json['tls_enabled'] as bool?) ?? false,
+        tlsCertSha256: (json['tls_cert_sha256'] as String?) ?? '',
+        tlsCertMode: (json['tls_cert_mode'] as String?) ?? 'self_signed',
+        tlsCertFile: (json['tls_cert_file'] as String?) ?? '',
+        tlsKeyFile: (json['tls_key_file'] as String?) ?? '',
+        tlsExtraSans: rawSans
+            .map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toList(),
+        activePairCode: (pairMap?['code'] as String?) ?? '',
+        activePairExpiresInS: (pairMap?['expires_in_s'] as num?)?.toInt() ?? 0,
+        devices: rawDevs
+            .whereType<Map<String, dynamic>>()
+            .map(AuthorizedDeviceItem.fromJson)
+            .toList(),
+      ),
+      (json['current_device_id'] as String?) ?? '',
     );
   }
+}
+
+extension HostSecurityStatusTraits on HostSecurityStatus {
+  String get currentDeviceId => _securityCurrentDeviceExpando[this] ?? '';
 }
 
 class PairHostResult {
@@ -519,6 +826,8 @@ class InjectionRecord {
 }
 
 final socketClientProvider = Provider<VibeSocketClient>((ref) {
+  authDeviceMetaCollector ??= collectClientDeviceTraits;
+  authSuggestedNameResolver ??= resolveSuggestedDeviceName;
   final client = VibeSocketClient();
   ref.onDispose(() {
     unawaited(client.dispose());
@@ -1509,7 +1818,6 @@ class HostActionController {
     String method,
     String path, {
     Map<String, String>? extraQuery,
-    Map<String, String>? extraHeaders,
     Map<String, dynamic>? body,
     Duration timeout = const Duration(seconds: 10),
   }) async {
@@ -1535,11 +1843,6 @@ class HostActionController {
           req = await httpClient.openUrl(method, uri);
       }
       applyAuthHeaders(req, settings.token);
-      if (extraHeaders != null) {
-        extraHeaders.forEach((k, v) {
-          if (v.isNotEmpty) req.headers.set(k, v);
-        });
-      }
       if (body != null) {
         req.headers.contentType = ContentType.json;
         req.write(jsonEncode(body));
@@ -1668,12 +1971,11 @@ class HostActionController {
       final plat = Platform.isIOS
           ? 'ios'
           : (Platform.isAndroid ? 'android' : Platform.operatingSystem);
-      ClientDeviceTraits traits = const ClientDeviceTraits();
+      Map<String, String> traits = const {};
       try {
-        traits = await DeviceTraitsCollector.collect();
+        traits = await collectClientDeviceTraits();
       } catch (_) {}
-      final effectiveName = traits.suggestedDeviceName(deviceName);
-      final traitsMap = traits.toJson();
+      final effectiveName = resolveSuggestedDeviceName(deviceName, traits);
       final req = await httpClient.postUrl(uri);
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({
@@ -1681,7 +1983,7 @@ class HostActionController {
         if (password.isNotEmpty) 'password': password,
         'device_name': effectiveName,
         'platform': plat,
-        if (traitsMap.isNotEmpty) 'device_meta': traitsMap,
+        if (traits.isNotEmpty) 'device_meta': traits,
       }));
       final resp = await req.close().timeout(const Duration(seconds: 10));
       final raw = await resp.transform(utf8.decoder).join();
@@ -1727,22 +2029,39 @@ class HostActionController {
   }
 
   Future<HostSecurityStatus> fetchHostSecurity() async {
-    Map<String, String>? extraHeaders;
+    final settings = _ref.read(settingsProvider);
+    final uri = _buildHostHttpUri(settings.wsUrl, '/api/host/security');
+    if (uri == null) return const HostSecurityStatus(error: 'Host 地址无效');
+    Map<String, String> traits = const {};
     try {
-      final traits = await DeviceTraitsCollector.collect();
-      if (traits.toJson().isNotEmpty) {
-        extraHeaders = {'X-VH-Device-Meta': traits.toBase64Header()};
-      }
+      traits = await collectClientDeviceTraits();
     } catch (_) {}
-    final (ok, msg, decoded) = await _accountHttpJson(
-      'GET',
-      '/api/host/security',
-      extraHeaders: extraHeaders,
-    );
-    if (!ok || decoded == null) {
-      return HostSecurityStatus(error: msg.isNotEmpty ? msg : '加载安全状态失败');
+    final httpClient = _createHostClient(timeout: const Duration(seconds: 5));
+    try {
+      final req = await httpClient.getUrl(uri);
+      applyAuthHeaders(req, settings.token);
+      if (traits.isNotEmpty) {
+        req.headers.set('X-VH-Device-Meta', encodeDeviceTraitsHeader(traits));
+      }
+      final resp = await req.close().timeout(const Duration(seconds: 10));
+      final raw = await resp.transform(utf8.decoder).join();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final ok = resp.statusCode >= 200 &&
+            resp.statusCode < 300 &&
+            decoded['ok'] == true;
+        if (!ok) {
+          final msg = (decoded['message'] as String?) ?? '加载安全状态失败';
+          return HostSecurityStatus(error: msg);
+        }
+        return HostSecurityStatus.fromJson(decoded);
+      }
+      return const HostSecurityStatus(error: '返回格式异常');
+    } catch (e) {
+      return HostSecurityStatus(error: '加载安全状态失败: $e');
+    } finally {
+      httpClient.close(force: true);
     }
-    return HostSecurityStatus.fromJson(decoded);
   }
 
   Future<(bool ok, String code, int expiresInS, String message)>
@@ -1814,7 +2133,9 @@ class HostActionController {
     );
     return (ok, msg);
   }
+}
 
+extension HostDeviceRenameExtension on HostActionController {
   Future<(bool ok, String message)> renameDevice(
     String deviceId,
     String newName,

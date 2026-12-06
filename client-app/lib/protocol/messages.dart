@@ -167,12 +167,28 @@ sealed class ProtocolMessage {
       };
 }
 
+final Expando<Map<String, dynamic>> _authDeviceMetaExpando =
+    Expando<Map<String, dynamic>>('_authDeviceMeta');
+
+Future<Map<String, String>> Function()? authDeviceMetaCollector;
+String Function(String configuredName, Map<String, String> traits)?
+    authSuggestedNameResolver;
+
+AuthMessage attachAuthDeviceMeta(
+  AuthMessage msg,
+  Map<String, dynamic>? meta,
+) {
+  if (meta != null && meta.isNotEmpty) {
+    _authDeviceMetaExpando[msg] = Map<String, dynamic>.from(meta);
+  }
+  return msg;
+}
+
 class AuthMessage extends ProtocolMessage {
   const AuthMessage({
     required this.token,
     this.clientName = 'unknown',
     this.platform = 'unknown',
-    this.deviceMeta,
     super.requestId,
     super.timestamp,
   });
@@ -180,20 +196,21 @@ class AuthMessage extends ProtocolMessage {
   final String token;
   final String clientName;
   final String platform;
-  final Map<String, dynamic>? deviceMeta;
 
   @override
   String get type => 'auth';
 
   @override
-  Map<String, dynamic> toJson() => {
-        ...envelope(),
-        'token': token,
-        'client_name': clientName,
-        'platform': platform,
-        if (deviceMeta != null && deviceMeta!.isNotEmpty)
-          'device_meta': deviceMeta,
-      };
+  Map<String, dynamic> toJson() {
+    final meta = _authDeviceMetaExpando[this];
+    return {
+      ...envelope(),
+      'token': token,
+      'client_name': clientName,
+      'platform': platform,
+      if (meta != null && meta.isNotEmpty) 'device_meta': meta,
+    };
+  }
 }
 
 class AuthAckMessage extends ProtocolMessage {

@@ -223,53 +223,12 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
     await _load();
   }
 
-  Future<void> _renameDevice(AuthorizedDeviceItem dev) async {
+  Future<void> _revokeDevice(AuthorizedDeviceItem dev) async {
     final p = VibeTheme.paletteOf(context);
-    final ctrl = TextEditingController(text: dev.name);
-    final nextName = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: p.panel,
-        title: Text('修改设备备注名称', style: TextStyle(color: p.text)),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 64,
-          decoration: const InputDecoration(
-            labelText: '设备名称',
-            hintText: '例如：主力 iPhone 16 Pro / 办公室 iPad',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (nextName == null || nextName.isEmpty || nextName == dev.name || !mounted) {
-      return;
-    }
-    setState(() => _busy = true);
-    final (ok, msg) =
-        await ref.read(hostActionProvider).renameDevice(dev.id, nextName);
-    if (!mounted) return;
-    setState(() => _busy = false);
-    _snack(msg, isError: !ok);
-    if (ok) await _load();
-  }
-
-  Future<void> _revokeDevice(
-    AuthorizedDeviceItem dev, {
-    bool isCurrent = false,
-  }) async {
-    final p = VibeTheme.paletteOf(context);
+    final activeId = ref.read(settingsProvider).activeHost.deviceId;
+    final curId = _status?.currentDeviceId ?? '';
+    final isCurrent = (curId.isNotEmpty && dev.id == curId) ||
+        (activeId.isNotEmpty && dev.id == activeId);
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -616,282 +575,19 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
                     const SizedBox(height: 12),
 
                     // 5. Authorized Devices
-                    _buildDevicesSection(p, st, activeHost.deviceId),
+                    _buildAuthorizedDevicesSection(
+                      context,
+                      ref,
+                      p,
+                      st,
+                      activeHost.deviceId,
+                      busy: _busy,
+                      sectionBuilder: _sectionCard,
+                      onRevoke: _revokeDevice,
+                      onReload: _load,
+                    ),
                   ],
                 ))),
-    );
-  }
-
-  IconData _deviceIcon(AuthorizedDeviceItem d) {
-    final modelLower = d.model.toLowerCase();
-    return switch (d.platform.toLowerCase()) {
-      'ios' => modelLower.contains('ipad')
-          ? Icons.tablet_mac_rounded
-          : Icons.phone_iphone_rounded,
-      'android' => Icons.android_rounded,
-      'windows' => Icons.desktop_windows_rounded,
-      'macos' => Icons.laptop_mac_rounded,
-      'linux' => Icons.computer_rounded,
-      _ => Icons.devices_other_rounded,
-    };
-  }
-
-  String _platformLabel(String platform) => switch (platform.toLowerCase()) {
-        'ios' => 'iOS / iPadOS',
-        'android' => 'Android',
-        'windows' => 'Windows',
-        'macos' => 'macOS',
-        'linux' => 'Linux',
-        'web' => 'Web',
-        final p when p.isNotEmpty && p != 'unknown' => p,
-        _ => '未知系统',
-      };
-
-  String _networkScopeLabel(String scope) => switch (scope) {
-        'lan' => '局域网',
-        'tailscale' => 'Tailscale',
-        'public' => '公网',
-        'loopback' => '本机回环',
-        _ => '',
-      };
-
-  String _authMethodLabel(String method) => switch (method) {
-        'pairing_code' => '6位码配对',
-        'master_password' => '主密码配对',
-        _ => '',
-      };
-
-  Widget _buildDevicesSection(
-    VibePalette p,
-    HostSecurityStatus st,
-    String activeProfileDeviceId,
-  ) {
-    final onlineCount = st.devices.where((d) => d.online).length;
-    return _sectionCard(
-      p,
-      title: '已授权设备 (${st.devices.length} 台 · $onlineCount 台在线)',
-      subtitle: '自动识别设备型号、系统与屏幕特征，实时显示在线状态与最后在线时间',
-      child: st.devices.isEmpty
-          ? Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Text(
-                '暂无已配对设备',
-                style: TextStyle(fontSize: 12.5, color: p.muted),
-              ),
-            )
-          : Column(
-              children: [
-                for (final d in st.devices)
-                  _buildDeviceCard(
-                    p,
-                    d,
-                    isCurrent: (st.currentDeviceId.isNotEmpty &&
-                            d.id == st.currentDeviceId) ||
-                        (activeProfileDeviceId.isNotEmpty &&
-                            d.id == activeProfileDeviceId),
-                  ),
-              ],
-            ),
-    );
-  }
-
-  Widget _buildDeviceCard(
-    VibePalette p,
-    AuthorizedDeviceItem d, {
-    required bool isCurrent,
-  }) {
-    final onlineColor = d.online ? p.success : p.muted;
-    final scopeLabel = _networkScopeLabel(d.networkScope);
-    final ipPart = d.lastIp.isNotEmpty
-        ? (scopeLabel.isNotEmpty ? '$scopeLabel ${d.lastIp}' : d.lastIp)
-        : scopeLabel;
-    final fingerprint = d.installId.isNotEmpty
-        ? d.installId
-        : (d.tokenHint.isNotEmpty
-            ? d.tokenHint.toUpperCase()
-            : d.id.replaceFirst('dev-', '').toUpperCase());
-
-    final traits = <String>[
-      if (d.model.isNotEmpty && d.model != d.name) d.model,
-      d.osVersion.isNotEmpty ? d.osVersion : _platformLabel(d.platform),
-      if (d.screen.isNotEmpty) d.screen,
-      if (d.appVersion.isNotEmpty) 'App ${d.appVersion}',
-      if (ipPart.isNotEmpty) ipPart,
-      if (fingerprint.isNotEmpty) '特征 #$fingerprint',
-      if (_authMethodLabel(d.authMethod).isNotEmpty)
-        _authMethodLabel(d.authMethod),
-    ];
-
-    final primaryTimeLine = d.online
-        ? '当前在线${d.wsConnections > 1 ? " (${d.wsConnections} 个连接)" : ""} · 最近活跃 ${formatDeviceTime(d.lastUsedAt)}'
-        : '最后在线：${formatDeviceTime(d.lastUsedAt)}';
-
-    final secondaryMeta = <String>[
-      '首次配对：${formatDeviceTime(d.createdAt, includeRelative: false)}',
-      if (d.hostname.isNotEmpty) '主机名 ${d.hostname}',
-      if (d.locale.isNotEmpty) d.locale,
-      d.id,
-    ].join(' · ');
-
-    return Container(
-      margin: const EdgeInsets.only(top: 9),
-      padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
-      decoration: BoxDecoration(
-        color: p.panelAlt,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: isCurrent
-              ? p.accent.withValues(alpha: 0.55)
-              : (d.online ? p.success.withValues(alpha: 0.45) : p.border),
-          width: isCurrent ? 1.3 : 1.0,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: onlineColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Icon(_deviceIcon(d), size: 19, color: onlineColor),
-              ),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      d.name,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                        color: p.text,
-                      ),
-                    ),
-                    if (isCurrent)
-                      _miniPill(
-                        '本机',
-                        color: p.accent,
-                      ),
-                    _miniPill(
-                      d.online ? '● 在线' : '○ 离线',
-                      color: d.online ? p.success : p.muted,
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: '修改备注',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                onPressed: _busy ? null : () => _renameDevice(d),
-                icon: Icon(Icons.edit_outlined, size: 17, color: p.muted),
-              ),
-              TextButton(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                ),
-                onPressed: _busy
-                    ? null
-                    : () => _revokeDevice(d, isCurrent: isCurrent),
-                child: Text(
-                  '吊销',
-                  style: TextStyle(
-                    color: p.danger,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 12.5,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (traits.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 5,
-              children: [
-                for (final t in traits) _traitChip(p, t),
-              ],
-            ),
-          ],
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Icon(
-                d.online
-                    ? Icons.wifi_tethering_rounded
-                    : Icons.schedule_rounded,
-                size: 13.5,
-                color: onlineColor,
-              ),
-              const SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  primaryTimeLine,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: d.online ? FontWeight.w600 : FontWeight.w500,
-                    color: d.online ? p.success : p.text.withValues(alpha: 0.85),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 3),
-          Text(
-            secondaryMeta,
-            style: TextStyle(fontSize: 10.5, color: p.muted),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _miniPill(String label, {required Color color}) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withValues(alpha: 0.4)),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w700,
-          color: color,
-        ),
-      ),
-    );
-  }
-
-  Widget _traitChip(VibePalette p, String label) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-      decoration: BoxDecoration(
-        color: p.bg.withValues(alpha: 0.65),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: p.border),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 10.5,
-          color: p.text.withValues(alpha: 0.88),
-        ),
-      ),
     );
   }
 
@@ -964,4 +660,346 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
       ),
     );
   }
+}
+
+IconData _deviceIcon(AuthorizedDeviceItem d) {
+  final modelLower = d.model.toLowerCase();
+  return switch (d.platform.toLowerCase()) {
+    'ios' => modelLower.contains('ipad')
+        ? Icons.tablet_mac_rounded
+        : Icons.phone_iphone_rounded,
+    'android' => Icons.android_rounded,
+    'windows' => Icons.desktop_windows_rounded,
+    'macos' => Icons.laptop_mac_rounded,
+    'linux' => Icons.computer_rounded,
+    _ => Icons.devices_other_rounded,
+  };
+}
+
+String _platformLabel(String platform) => switch (platform.toLowerCase()) {
+      'ios' => 'iOS / iPadOS',
+      'android' => 'Android',
+      'windows' => 'Windows',
+      'macos' => 'macOS',
+      'linux' => 'Linux',
+      'web' => 'Web',
+      final p when p.isNotEmpty && p != 'unknown' => p,
+      _ => '未知系统',
+    };
+
+String _networkScopeLabel(String scope) => switch (scope) {
+      'lan' => '局域网',
+      'tailscale' => 'Tailscale',
+      'public' => '公网',
+      'loopback' => '本机回环',
+      _ => '',
+    };
+
+String _authMethodLabel(String method) => switch (method) {
+      'pairing_code' => '6位码配对',
+      'master_password' => '主密码配对',
+      _ => '',
+    };
+
+Future<void> _renameDeviceAction(
+  BuildContext context,
+  WidgetRef ref,
+  AuthorizedDeviceItem dev,
+  Future<void> Function() onReload,
+) async {
+  final p = VibeTheme.paletteOf(context);
+  final ctrl = TextEditingController(text: dev.name);
+  final nextName = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: p.panel,
+      title: Text('修改设备备注名称', style: TextStyle(color: p.text)),
+      content: TextField(
+        controller: ctrl,
+        autofocus: true,
+        maxLength: 64,
+        decoration: const InputDecoration(
+          labelText: '设备名称',
+          hintText: '例如：主力 iPhone 16 Pro / 办公室 iPad',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+          child: const Text('保存'),
+        ),
+      ],
+    ),
+  );
+  ctrl.dispose();
+  if (nextName == null ||
+      nextName.isEmpty ||
+      nextName == dev.name ||
+      !context.mounted) {
+    return;
+  }
+  final (ok, msg) =
+      await ref.read(hostActionProvider).renameDevice(dev.id, nextName);
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(msg),
+      backgroundColor: ok ? null : VibeTheme.danger,
+    ),
+  );
+  if (ok) await onReload();
+}
+
+Widget _buildAuthorizedDevicesSection(
+  BuildContext context,
+  WidgetRef ref,
+  VibePalette p,
+  HostSecurityStatus st,
+  String activeProfileDeviceId, {
+  required bool busy,
+  required Widget Function(
+    VibePalette p, {
+    required String title,
+    required String subtitle,
+    Widget? trailing,
+    required Widget child,
+  }) sectionBuilder,
+  required Future<void> Function(AuthorizedDeviceItem) onRevoke,
+  required Future<void> Function() onReload,
+}) {
+  final onlineCount = st.devices.where((d) => d.online).length;
+  return sectionBuilder(
+    p,
+    title: '已授权设备 (${st.devices.length} 台 · $onlineCount 台在线)',
+    subtitle: '自动识别设备型号、系统与屏幕特征，实时显示在线状态与最后在线时间',
+    child: st.devices.isEmpty
+        ? Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Text(
+              '暂无已配对设备',
+              style: TextStyle(fontSize: 12.5, color: p.muted),
+            ),
+          )
+        : Column(
+            children: [
+              for (final d in st.devices)
+                _buildAuthorizedDeviceCard(
+                  context,
+                  ref,
+                  p,
+                  d,
+                  isCurrent: (st.currentDeviceId.isNotEmpty &&
+                          d.id == st.currentDeviceId) ||
+                      (activeProfileDeviceId.isNotEmpty &&
+                          d.id == activeProfileDeviceId),
+                  busy: busy,
+                  onRevoke: onRevoke,
+                  onReload: onReload,
+                ),
+            ],
+          ),
+  );
+}
+
+Widget _buildAuthorizedDeviceCard(
+  BuildContext context,
+  WidgetRef ref,
+  VibePalette p,
+  AuthorizedDeviceItem d, {
+  required bool isCurrent,
+  required bool busy,
+  required Future<void> Function(AuthorizedDeviceItem) onRevoke,
+  required Future<void> Function() onReload,
+}) {
+  final onlineColor = d.online ? p.success : p.muted;
+  final scopeLabel = _networkScopeLabel(d.networkScope);
+  final ipPart = d.lastIp.isNotEmpty
+      ? (scopeLabel.isNotEmpty ? '$scopeLabel ${d.lastIp}' : d.lastIp)
+      : scopeLabel;
+  final fingerprint = d.installId.isNotEmpty
+      ? d.installId
+      : (d.tokenHint.isNotEmpty
+          ? d.tokenHint.toUpperCase()
+          : d.id.replaceFirst('dev-', '').toUpperCase());
+
+  final traits = <String>[
+    if (d.model.isNotEmpty && d.model != d.name) d.model,
+    d.osVersion.isNotEmpty ? d.osVersion : _platformLabel(d.platform),
+    if (d.screen.isNotEmpty) d.screen,
+    if (d.appVersion.isNotEmpty) 'App ${d.appVersion}',
+    if (ipPart.isNotEmpty) ipPart,
+    if (fingerprint.isNotEmpty) '特征 #$fingerprint',
+    if (_authMethodLabel(d.authMethod).isNotEmpty)
+      _authMethodLabel(d.authMethod),
+  ];
+
+  final primaryTimeLine = d.online
+      ? '当前在线${d.wsConnections > 1 ? " (${d.wsConnections} 个连接)" : ""} · 最近活跃 ${formatDeviceTime(d.lastUsedAt)}'
+      : '最后在线：${formatDeviceTime(d.lastUsedAt)}';
+
+  final secondaryMeta = <String>[
+    '首次配对：${formatDeviceTime(d.createdAt, includeRelative: false)}',
+    if (d.hostname.isNotEmpty) '主机名 ${d.hostname}',
+    if (d.locale.isNotEmpty) d.locale,
+    d.id,
+  ].join(' · ');
+
+  return Container(
+    margin: const EdgeInsets.only(top: 9),
+    padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+    decoration: BoxDecoration(
+      color: p.panelAlt,
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(
+        color: isCurrent
+            ? p.accent.withValues(alpha: 0.55)
+            : (d.online ? p.success.withValues(alpha: 0.45) : p.border),
+        width: isCurrent ? 1.3 : 1.0,
+      ),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: onlineColor.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Icon(_deviceIcon(d), size: 19, color: onlineColor),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    d.name,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: p.text,
+                    ),
+                  ),
+                  if (isCurrent) _miniDevicePill('本机', color: p.accent),
+                  _miniDevicePill(
+                    d.online ? '● 在线' : '○ 离线',
+                    color: d.online ? p.success : p.muted,
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: '修改备注',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              onPressed: busy
+                  ? null
+                  : () => _renameDeviceAction(context, ref, d, onReload),
+              icon: Icon(Icons.edit_outlined, size: 17, color: p.muted),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: busy ? null : () => onRevoke(d),
+              child: Text(
+                '吊销',
+                style: TextStyle(
+                  color: p.danger,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 12.5,
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (traits.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 5,
+            children: [
+              for (final t in traits) _deviceTraitChip(p, t),
+            ],
+          ),
+        ],
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Icon(
+              d.online ? Icons.wifi_tethering_rounded : Icons.schedule_rounded,
+              size: 13.5,
+              color: onlineColor,
+            ),
+            const SizedBox(width: 5),
+            Expanded(
+              child: Text(
+                primaryTimeLine,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: d.online ? FontWeight.w600 : FontWeight.w500,
+                  color: d.online ? p.success : p.text.withValues(alpha: 0.85),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 3),
+        Text(
+          secondaryMeta,
+          style: TextStyle(fontSize: 10.5, color: p.muted),
+        ),
+      ],
+    ),
+  );
+}
+
+Widget _miniDevicePill(String label, {required Color color}) {
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.14),
+      borderRadius: BorderRadius.circular(999),
+      border: Border.all(color: color.withValues(alpha: 0.4)),
+    ),
+    child: Text(
+      label,
+      style: TextStyle(
+        fontSize: 10.5,
+        fontWeight: FontWeight.w700,
+        color: color,
+      ),
+    ),
+  );
+}
+
+Widget _deviceTraitChip(VibePalette p, String label) {
+  return Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+    decoration: BoxDecoration(
+      color: p.bg.withValues(alpha: 0.65),
+      borderRadius: BorderRadius.circular(6),
+      border: Border.all(color: p.border),
+    ),
+    child: Text(
+      label,
+      style: TextStyle(
+        fontSize: 10.5,
+        color: p.text.withValues(alpha: 0.88),
+      ),
+    ),
+  );
 }

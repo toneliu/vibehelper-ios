@@ -7,7 +7,6 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../protocol/messages.dart';
-import 'device_traits.dart';
 import 'host_alert_notifier.dart';
 import 'pinned_http_client.dart';
 
@@ -219,20 +218,26 @@ class VibeSocketClient {
 
       _emitState(_snapshot.copyWith(phase: ConnectionPhase.authenticating));
       final detectedPlatform = _detectPlatform();
-      ClientDeviceTraits traits = const ClientDeviceTraits();
-      try {
-        traits = await DeviceTraitsCollector.collect();
-      } catch (_) {}
-      final effectiveClientName = traits.suggestedDeviceName(_clientName);
-      final traitsMap = traits.toJson();
+      Map<String, String> traits = const {};
+      final collector = authDeviceMetaCollector;
+      if (collector != null) {
+        try {
+          traits = await collector();
+        } catch (_) {}
+      }
+      final resolver = authSuggestedNameResolver;
+      final effectiveClientName =
+          resolver != null ? resolver(_clientName, traits) : _clientName;
       var authResp = await sendAndWait(
-        AuthMessage(
-          requestId: nextRequestId(),
-          timestamp: DateTime.now().millisecondsSinceEpoch,
-          token: _token,
-          clientName: effectiveClientName,
-          platform: detectedPlatform,
-          deviceMeta: traitsMap.isEmpty ? null : traitsMap,
+        attachAuthDeviceMeta(
+          AuthMessage(
+            requestId: nextRequestId(),
+            timestamp: DateTime.now().millisecondsSinceEpoch,
+            token: _token,
+            clientName: effectiveClientName,
+            platform: detectedPlatform,
+          ),
+          traits,
         ),
         timeout: const Duration(seconds: 6),
       );
