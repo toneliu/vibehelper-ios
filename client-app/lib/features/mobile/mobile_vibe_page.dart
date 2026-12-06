@@ -48,6 +48,22 @@ import 'screen_annotate_page.dart';
 /// - 2 (`终端`): Interactive remote PTY / PowerShell command execution over `/ws/terminal`
 /// - 3 (`主机`): Multi-Host live health dashboard, AI IDE CDP launcher/switcher, target window picker
 /// - 4 (`我的`): Light/Dark theme switch, voice & paste preferences, app metadata
+class _DeferredDraftHolder {
+  Timer? timer;
+  DraftUpdateMessage? message;
+  String localSnapshot = '';
+
+  void cancel() {
+    timer?.cancel();
+    timer = null;
+    message = null;
+    localSnapshot = '';
+  }
+}
+
+final Expando<_DeferredDraftHolder> _deferredDraftByState =
+    Expando<_DeferredDraftHolder>('_deferredDraftByState');
+
 class MobileVibePage extends ConsumerStatefulWidget {
   const MobileVibePage({super.key});
 
@@ -622,6 +638,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     WidgetsBinding.instance.removeObserver(this);
     _pauseSendTimer?.cancel();
     _draftSyncDebounce?.cancel();
+    _deferredDraftByState[this]?.cancel();
     _tapRippleTimer?.cancel();
     _topToastTimer?.cancel();
     _topToastEntry?.remove();
@@ -661,6 +678,22 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     _lastBottomViewInset = bottomInset;
   }
 
+  void _scheduleDeferredDraftRetry(DraftUpdateMessage msg, int delayMs) {
+    final holder = (_deferredDraftByState[this] ??= _DeferredDraftHolder());
+    holder.timer?.cancel();
+    holder.message = msg;
+    holder.localSnapshot = _inputCtrl.text;
+    holder.timer = Timer(Duration(milliseconds: delayMs.clamp(120, 5000)), () {
+      if (!mounted) return;
+      final pending = holder.message;
+      final snapshot = holder.localSnapshot;
+      holder.timer = null;
+      holder.message = null;
+      if (pending == null || _inputCtrl.text != snapshot) return;
+      _onHostMessage(pending);
+    });
+  }
+
   void _onHostMessage(ProtocolMessage msg) {
     if (!mounted || msg is! DraftUpdateMessage) return;
     final wc = ref.read(windowContentProvider);
@@ -673,8 +706,11 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         msg.sessionId!.toLowerCase() != localSid.toLowerCase()) {
       return;
     }
+    final voiceActive =
+        _holdingMic || ref.read(remoteStreamProvider).audioBridgeActive;
     final composing = _inputCtrl.value.composing;
     if (composing.isValid && !composing.isCollapsed) {
+      _scheduleDeferredDraftRetry(msg, 350);
       return;
     }
     final incomingNorm =
@@ -688,25 +724,31 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
         _inputCtrl.text.replaceAll('\r\n', '\n').replaceAll('\u00a0', ' ');
     if (incomingNorm == localNorm) {
       _lastSyncedDraft = _inputCtrl.text;
+      _deferredDraftByState[this]?.cancel();
       return;
     }
     final incomingTrimRight =
         incomingNorm.replaceFirst(RegExp(r'[ \t]+$'), '');
     final localTrimRight = localNorm.replaceFirst(RegExp(r'[ \t]+$'), '');
     if (incomingTrimRight == localTrimRight) {
+      _deferredDraftByState[this]?.cancel();
       return;
     }
     final elapsedMs = DateTime.now().difference(_lastLocalEditAt).inMilliseconds;
-    if (elapsedMs < 2500) {
+    if (!voiceActive && elapsedMs < 2500) {
+      _scheduleDeferredDraftRetry(msg, 2500 - elapsedMs + 120);
       return;
     }
-    if (_inputFocus.hasFocus &&
+    if (!voiceActive &&
+        _inputFocus.hasFocus &&
         _inputCtrl.text.isNotEmpty &&
         incomingTrimRight.isNotEmpty &&
         localNorm.startsWith(incomingTrimRight) &&
         elapsedMs < 4500) {
+      _scheduleDeferredDraftRetry(msg, 4500 - elapsedMs + 120);
       return;
     }
+    _deferredDraftByState[this]?.cancel();
     _applyingRemoteDraft = true;
     _lastSyncedDraft = msg.text;
     _inputCtrl.value = TextEditingValue(
@@ -730,6 +772,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     try {
       _pauseSendTimer?.cancel();
       _draftSyncDebounce?.cancel();
+      _deferredDraftByState[this]?.cancel();
       final text = (overrideText ?? _inputCtrl.text).trim();
       if (text.isEmpty) {
         if (overrideText == null && _pendingAttachments.isNotEmpty) {
@@ -3298,31 +3341,19 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
                 // Input TextField ("问一问或按住说话")
                 Expanded(
-                  child: TextField(
+                  child: MobileComposerTextField(
                     controller: _inputCtrl,
                     focusNode: _inputFocus,
-                    enabled: true,
+                    forceFollowLatest: _holdingMic || micOn,
                     minLines: 1,
                     maxLines: 4,
-                    textInputAction: TextInputAction.send,
                     onChanged: _onInputChanged,
                     onSubmitted: (_) => _sendText(),
                     style: TextStyle(fontSize: 15, color: p.text),
-                    decoration: InputDecoration(
-                      hintText: _holdingMic
-                          ? '正在长按说话，松开结束...'
-                          : (connected ? '问一问或按住说话' : '离线可先输入，点右侧加入待发队列'),
-                      hintStyle: TextStyle(fontSize: 15, color: p.muted),
-                      filled: false,
-                      fillColor: Colors.transparent,
-                      hoverColor: Colors.transparent,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 4, vertical: 9),
-                    ),
+                    hintText: _holdingMic
+                        ? '正在长按说话，松开结束...'
+                        : (connected ? '问一问或按住说话' : '离线可先输入，点右侧加入待发队列'),
+                    hintStyle: TextStyle(fontSize: 15, color: p.muted),
                   ),
                 ),
 

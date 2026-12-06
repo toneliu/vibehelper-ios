@@ -14,6 +14,9 @@ import '../stream/webrtc_stream_controller.dart';
 import '../windows/window_controller.dart';
 import 'voice_controller.dart';
 
+final Expando<ScrollController> _voicePromptScrollCtrls =
+    Expando<ScrollController>('_voicePromptScrollCtrls');
+
 class VoiceConsolePanel extends ConsumerStatefulWidget {
   const VoiceConsolePanel({super.key});
 
@@ -68,6 +71,7 @@ class _VoiceConsolePanelState extends ConsumerState<VoiceConsolePanel> {
     _pauseSendTimer?.cancel();
     _promptCtrl.dispose();
     _promptFocus.dispose();
+    _voicePromptScrollCtrls[this]?.dispose();
     super.dispose();
   }
 
@@ -117,6 +121,8 @@ class _VoiceConsolePanelState extends ConsumerState<VoiceConsolePanel> {
     final connSnap = ref.watch(socketSnapshotProvider).valueOrNull;
     final connected = connSnap?.isConnected ?? false;
 
+    final promptScrollCtrl = (_voicePromptScrollCtrls[this] ??= ScrollController());
+
     ref.listen<String>(
       voiceControllerProvider.select((s) => s.liveTranscript),
       (_, next) {
@@ -125,6 +131,17 @@ class _VoiceConsolePanelState extends ConsumerState<VoiceConsolePanel> {
             text: next,
             selection: TextSelection.collapsed(offset: next.length),
           );
+          void jumpEnd() {
+            if (!mounted || !promptScrollCtrl.hasClients) return;
+            final maxExt = promptScrollCtrl.position.maxScrollExtent;
+            if (maxExt > 0 && (promptScrollCtrl.offset - maxExt).abs() > 0.5) {
+              promptScrollCtrl.jumpTo(maxExt);
+            }
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            jumpEnd();
+            unawaited(Future<void>.microtask(jumpEnd));
+          });
         }
       },
     );
@@ -195,6 +212,7 @@ class _VoiceConsolePanelState extends ConsumerState<VoiceConsolePanel> {
             TextField(
               controller: _promptCtrl,
               focusNode: _promptFocus,
+              scrollController: promptScrollCtrl,
               maxLines: 3,
               minLines: 2,
               textInputAction: TextInputAction.send,

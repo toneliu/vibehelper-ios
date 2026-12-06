@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/theme.dart';
@@ -800,6 +802,194 @@ class MobilePendingAttachmentsBar extends StatelessWidget {
                   ),
               ],
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Auto-scrolling multi-line input field for the mobile composer pill.
+///
+/// Ensures live voice recognition / dictation text that overflows [maxLines]
+/// stays scrolled to the bottom so the newest recognized words are visible.
+class MobileComposerTextField extends StatefulWidget {
+  const MobileComposerTextField({
+    super.key,
+    required this.controller,
+    required this.focusNode,
+    this.scrollController,
+    this.onChanged,
+    this.onSubmitted,
+    required this.hintText,
+    this.style,
+    this.hintStyle,
+    this.forceFollowLatest = false,
+    this.minLines = 1,
+    this.maxLines = 4,
+    this.contentPadding = const EdgeInsets.symmetric(horizontal: 4, vertical: 9),
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final ScrollController? scrollController;
+  final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
+  final String hintText;
+  final TextStyle? style;
+  final TextStyle? hintStyle;
+  final bool forceFollowLatest;
+  final int minLines;
+  final int maxLines;
+  final EdgeInsetsGeometry contentPadding;
+
+  @override
+  State<MobileComposerTextField> createState() =>
+      _MobileComposerTextFieldState();
+}
+
+class _MobileComposerTextFieldState extends State<MobileComposerTextField> {
+  ScrollController? _ownedScrollCtrl;
+  String _lastText = '';
+  bool _userDragging = false;
+  int _scrollSeq = 0;
+
+  ScrollController get _effectiveScrollCtrl =>
+      widget.scrollController ?? (_ownedScrollCtrl ??= ScrollController());
+
+  @override
+  void initState() {
+    super.initState();
+    _lastText = widget.controller.text;
+    widget.controller.addListener(_onControllerChanged);
+    if (_lastText.isNotEmpty &&
+        (widget.forceFollowLatest || !widget.focusNode.hasFocus)) {
+      _scheduleScrollToLatest();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant MobileComposerTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      _lastText = widget.controller.text;
+      widget.controller.addListener(_onControllerChanged);
+    }
+    if (!oldWidget.forceFollowLatest &&
+        widget.forceFollowLatest &&
+        widget.controller.text.isNotEmpty) {
+      _scheduleScrollToLatest();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
+    _ownedScrollCtrl?.dispose();
+    super.dispose();
+  }
+
+  static int _commonSuffixLength(String a, String b) {
+    final maxLen = math.min(a.length, b.length);
+    int matched = 0;
+    while (matched < maxLen &&
+        a.codeUnitAt(a.length - 1 - matched) ==
+            b.codeUnitAt(b.length - 1 - matched)) {
+      matched++;
+    }
+    return matched;
+  }
+
+  void _onControllerChanged() {
+    final value = widget.controller.value;
+    final text = value.text;
+    if (text == _lastText) return;
+    final oldText = _lastText;
+    _lastText = text;
+    if (text.isEmpty || _userDragging) return;
+
+    final sel = value.selection;
+    final comp = value.composing;
+    final unfocused = !widget.focusNode.hasFocus;
+    final cursorAtEnd = !sel.isValid ||
+        sel.extentOffset < 0 ||
+        sel.extentOffset >= text.length - 1;
+    final composingAtEnd =
+        comp.isValid && !comp.isCollapsed && comp.end >= text.length - 1;
+    final suffixLen = _commonSuffixLength(oldText, text);
+    final tailChanged = suffixLen <= 6;
+
+    if (widget.forceFollowLatest ||
+        unfocused ||
+        cursorAtEnd ||
+        composingAtEnd ||
+        tailChanged) {
+      _scheduleScrollToLatest();
+    }
+  }
+
+  void _jumpToMaxExtent(int seq) {
+    if (!mounted || seq != _scrollSeq || _userDragging) return;
+    final ctrl = _effectiveScrollCtrl;
+    if (!ctrl.hasClients) return;
+    final maxExt = ctrl.position.maxScrollExtent;
+    if (maxExt > 0 && (ctrl.offset - maxExt).abs() > 0.5) {
+      ctrl.jumpTo(maxExt);
+    }
+  }
+
+  void _scheduleScrollToLatest() {
+    final seq = ++_scrollSeq;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _jumpToMaxExtent(seq);
+      // Run after EditableTextState._showCaretOnScreen's own post-frame callback
+      // so IME composing updates with selection pinned at start stay at bottom.
+      unawaited(Future<void>.microtask(() => _jumpToMaxExtent(seq)));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _jumpToMaxExtent(seq);
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scrollCtrl = _effectiveScrollCtrl;
+    return NotificationListener<UserScrollNotification>(
+      onNotification: (notification) {
+        final dragging = notification.direction != ScrollDirection.idle;
+        if (dragging) {
+          _scrollSeq++;
+        }
+        _userDragging = dragging;
+        return false;
+      },
+      child: Scrollbar(
+        controller: scrollCtrl,
+        thickness: 2.5,
+        radius: const Radius.circular(2),
+        child: TextField(
+          controller: widget.controller,
+          focusNode: widget.focusNode,
+          scrollController: scrollCtrl,
+          enabled: true,
+          minLines: widget.minLines,
+          maxLines: widget.maxLines,
+          textInputAction: TextInputAction.send,
+          onChanged: widget.onChanged,
+          onSubmitted: widget.onSubmitted,
+          style: widget.style,
+          decoration: InputDecoration(
+            hintText: widget.hintText,
+            hintStyle: widget.hintStyle,
+            filled: false,
+            fillColor: Colors.transparent,
+            hoverColor: Colors.transparent,
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
+            contentPadding: widget.contentPadding,
           ),
         ),
       ),

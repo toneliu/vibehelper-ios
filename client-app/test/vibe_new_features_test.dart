@@ -12,6 +12,7 @@ import 'package:vibehelper_client/core/vibe_socket_client.dart';
 import 'package:vibehelper_client/features/connection/connection_controller.dart';
 import 'package:vibehelper_client/features/mobile/dev_ports_sheet.dart';
 import 'package:vibehelper_client/features/mobile/git_changes_sheet.dart';
+import 'package:vibehelper_client/features/mobile/mobile_composer_widgets.dart';
 import 'package:vibehelper_client/features/reader/code_file_preview_sheet.dart';
 import 'package:vibehelper_client/features/reader/vibe_markdown_view.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
@@ -482,6 +483,166 @@ void main() {
         expect(hitMdImg, isTrue);
         expect(tapped, contains('17_ai_selector_v2.png'));
         expect(tapped, contains('file:///tmp/17_ai_selector_v2.png'));
+      },
+    );
+  });
+
+  group('MobileComposerTextField speech auto-scroll', () {
+    testWidgets(
+      'unfocused multi-line voice updates scroll to bottom maxScrollExtent',
+      (tester) async {
+        final ctrl = TextEditingController();
+        final focus = FocusNode();
+        final scrollCtrl = ScrollController();
+        addTearDown(() {
+          ctrl.dispose();
+          focus.dispose();
+          scrollCtrl.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 200,
+                child: MobileComposerTextField(
+                  controller: ctrl,
+                  focusNode: focus,
+                  scrollController: scrollCtrl,
+                  hintText: '问一问或按住说话',
+                  style: const TextStyle(fontSize: 15),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        expect(focus.hasFocus, isFalse);
+        final lines = List.generate(12, (i) => '语音识别第 ${i + 1} 行测试内容').join('\n');
+        ctrl.value = TextEditingValue(
+          text: lines,
+          selection: TextSelection.collapsed(offset: lines.length),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pumpAndSettle();
+
+        expect(scrollCtrl.hasClients, isTrue);
+        expect(scrollCtrl.position.maxScrollExtent, greaterThan(0));
+        expect(
+          (scrollCtrl.offset - scrollCtrl.position.maxScrollExtent).abs(),
+          lessThan(1.0),
+        );
+      },
+    );
+
+    testWidgets(
+      'focused IME composing with selection stuck at 0 still scrolls to bottom',
+      (tester) async {
+        final ctrl = TextEditingController();
+        final focus = FocusNode();
+        final scrollCtrl = ScrollController();
+        addTearDown(() {
+          ctrl.dispose();
+          focus.dispose();
+          scrollCtrl.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 200,
+                child: MobileComposerTextField(
+                  controller: ctrl,
+                  focusNode: focus,
+                  scrollController: scrollCtrl,
+                  hintText: '问一问或按住说话',
+                  style: const TextStyle(fontSize: 15),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byType(TextField));
+        await tester.pump();
+        expect(focus.hasFocus, isTrue);
+
+        final part1 = List.generate(6, (i) => '识别句子片段 ${i + 1}').join('\n');
+        ctrl.value = TextEditingValue(
+          text: part1,
+          selection: const TextSelection.collapsed(offset: 0),
+          composing: TextRange(start: 0, end: part1.length),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final part2 = List.generate(12, (i) => '识别句子片段 ${i + 1}').join('\n');
+        ctrl.value = TextEditingValue(
+          text: part2,
+          selection: const TextSelection.collapsed(offset: 0),
+          composing: TextRange(start: 0, end: part2.length),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.pumpAndSettle();
+
+        expect(scrollCtrl.position.maxScrollExtent, greaterThan(0));
+        expect(
+          (scrollCtrl.offset - scrollCtrl.position.maxScrollExtent).abs(),
+          lessThan(1.0),
+        );
+      },
+    );
+
+    testWidgets(
+      'manual mid-text edit when scrolled to top does not force-jump to bottom',
+      (tester) async {
+        final lines = List.generate(12, (i) => '第 ${i + 1} 行用于手工编辑测试').join('\n');
+        final ctrl = TextEditingController(text: lines);
+        final focus = FocusNode();
+        final scrollCtrl = ScrollController();
+        addTearDown(() {
+          ctrl.dispose();
+          focus.dispose();
+          scrollCtrl.dispose();
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 200,
+                child: MobileComposerTextField(
+                  controller: ctrl,
+                  focusNode: focus,
+                  scrollController: scrollCtrl,
+                  forceFollowLatest: false,
+                  hintText: '问一问或按住说话',
+                  style: const TextStyle(fontSize: 15),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byType(TextField));
+        await tester.pumpAndSettle();
+        scrollCtrl.jumpTo(0.0);
+        await tester.pump();
+        expect(scrollCtrl.position.maxScrollExtent, greaterThan(0));
+        expect(scrollCtrl.offset, 0.0);
+
+        final edited = '${lines.substring(0, 4)}X${lines.substring(4)}';
+        ctrl.value = TextEditingValue(
+          text: edited,
+          selection: const TextSelection.collapsed(offset: 5),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(scrollCtrl.offset, lessThan(scrollCtrl.position.maxScrollExtent));
       },
     );
   });
