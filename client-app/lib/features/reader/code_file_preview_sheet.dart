@@ -1316,63 +1316,67 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
             constraints.maxWidth,
             gutterWidth + _maxDisplayCols * 7.6 + 32.0,
           );
-          return SelectionArea(
-            child: Scrollbar(
-              controller: _vScrollCtrl,
-              child: SingleChildScrollView(
-                controller: _hScrollCtrl,
-                scrollDirection: Axis.horizontal,
-                child: SizedBox(
-                  width: contentWidth,
-                  height: constraints.maxHeight,
-                  child: ListView.builder(
-                    controller: _vScrollCtrl,
-                    itemExtent: _lineHeight,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemCount: _lines.length,
-                    itemBuilder: (ctx, idx) {
-                      final lineNum = idx + 1;
-                      final lineText = _lines[idx];
-                      final isHighlighted = sLine != null &&
-                          lineNum >= sLine &&
-                          lineNum <= (eLine ?? sLine);
+          return DefaultSelectionStyle.merge(
+            selectionColor: const Color(0x7538BDF8),
+            cursorColor: const Color(0xFF38BDF8),
+            child: SelectionArea(
+              child: Scrollbar(
+                controller: _vScrollCtrl,
+                child: SingleChildScrollView(
+                  controller: _hScrollCtrl,
+                  scrollDirection: Axis.horizontal,
+                  child: SizedBox(
+                    width: contentWidth,
+                    height: constraints.maxHeight,
+                    child: ListView.builder(
+                      controller: _vScrollCtrl,
+                      itemExtent: _lineHeight,
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      itemCount: _lines.length,
+                      itemBuilder: (ctx, idx) {
+                        final lineNum = idx + 1;
+                        final lineText = _lines[idx];
+                        final isHighlighted = sLine != null &&
+                            lineNum >= sLine &&
+                            lineNum <= (eLine ?? sLine);
 
-                      return Container(
-                        height: _lineHeight,
-                        decoration: BoxDecoration(
-                          color: isHighlighted
-                              ? p.accent.withValues(alpha: 0.22)
-                              : null,
-                          border: isHighlighted
-                              ? Border(
-                                  left: BorderSide(color: p.accent, width: 3),
-                                )
-                              : null,
-                        ),
-                        padding: EdgeInsets.only(
-                          left: isHighlighted ? 5 : 8,
-                          right: 12,
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            SizedBox(
-                              width: gutterWidth,
-                              child: Text(
-                                '$lineNum',
-                                textAlign: TextAlign.right,
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 11.5,
-                                  color: isHighlighted
-                                      ? p.accent
-                                      : const Color(0xFF64748B),
-                                  fontWeight: isHighlighted
-                                      ? FontWeight.w700
-                                      : FontWeight.w400,
+                        return Container(
+                          height: _lineHeight,
+                          decoration: BoxDecoration(
+                            color: isHighlighted
+                                ? const Color(0x2EFACC15)
+                                : null,
+                            border: isHighlighted
+                                ? const Border(
+                                    left: BorderSide(
+                                        color: Color(0xFFFACC15), width: 3),
+                                  )
+                                : null,
+                          ),
+                          padding: EdgeInsets.only(
+                            left: isHighlighted ? 5 : 8,
+                            right: 12,
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: gutterWidth,
+                                child: Text(
+                                  '$lineNum',
+                                  textAlign: TextAlign.right,
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 11.5,
+                                    color: isHighlighted
+                                        ? const Color(0xFFFACC15)
+                                        : const Color(0xFF64748B),
+                                    fontWeight: isHighlighted
+                                        ? FontWeight.w700
+                                        : FontWeight.w400,
+                                  ),
                                 ),
                               ),
-                            ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: highlightEnabled
@@ -1406,6 +1410,7 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
                 ),
               ),
             ),
+          ),
           );
         },
       ),

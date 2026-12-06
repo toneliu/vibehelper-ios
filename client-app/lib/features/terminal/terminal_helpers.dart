@@ -115,6 +115,52 @@ String normalizePipedNewlines(String data) {
   return data.replaceAll(RegExp(r'(?<!\r)\n'), '\r\n');
 }
 
+/// Normalizes a fenced code block payload before injecting it as a shell command:
+/// - converts CRLF -> LF, drops leading blank lines and trailing whitespace/newlines;
+/// - if every non-empty line starts with a copied shell prompt (`$ `), strips `$ `.
+String normalizeTerminalInjectCommand(String rawCode) {
+  final normalized = rawCode.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final rawLines = normalized.split('\n');
+  var start = 0;
+  while (start < rawLines.length && rawLines[start].trim().isEmpty) {
+    start++;
+  }
+  var end = rawLines.length;
+  while (end > start && rawLines[end - 1].trim().isEmpty) {
+    end--;
+  }
+  if (start >= end) return '';
+  var slice = rawLines.sublist(start, end);
+  int? minIndent;
+  for (final line in slice) {
+    if (line.trim().isEmpty) continue;
+    var count = 0;
+    while (count < line.length && line.codeUnitAt(count) == 0x20) {
+      count++;
+    }
+    if (minIndent == null || count < minIndent) {
+      minIndent = count;
+    }
+  }
+  if (minIndent != null && minIndent > 0) {
+    slice = slice
+        .map((line) => line.length >= minIndent! ? line.substring(minIndent) : '')
+        .toList();
+  }
+  final promptRe = RegExp(r'^\$\s+');
+  final nonEmpty = slice.where((l) => l.trim().isNotEmpty).toList();
+  final stripDollarPrompt =
+      nonEmpty.isNotEmpty && nonEmpty.every((l) => promptRe.hasMatch(l.trimLeft()));
+  final cleaned = slice.map((line) {
+    if (!stripDollarPrompt) return line;
+    final trimmedLeft = line.trimLeft();
+    return promptRe.hasMatch(trimmedLeft)
+        ? trimmedLeft.replaceFirst(promptRe, '')
+        : line;
+  }).join('\n');
+  return cleaned.trimRight();
+}
+
 /// Parses the payload of an OSC 7 sequence (`file://host/path`) into a local path.
 ///
 /// [args] is the list of `;`-separated OSC arguments after the `7` code.

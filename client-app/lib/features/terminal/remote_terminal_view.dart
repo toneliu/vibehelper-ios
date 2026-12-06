@@ -24,6 +24,63 @@ class TerminalOpenRequest {
   final int seq;
 }
 
+final Expando<String> _terminalCommandRequestExpando =
+    Expando<String>('_terminalCommandRequest');
+final Expando<List<String>> _pendingTabCommandsExpando =
+    Expando<List<String>>('_pendingTabCommands');
+
+/// Creates a [TerminalOpenRequest] carrying an executable shell [command] via [Expando]
+/// without altering [TerminalOpenRequest]'s AOT field/constructor layout.
+TerminalOpenRequest createTerminalCommandRequest({
+  required String command,
+  String cwd = '',
+  required int seq,
+}) {
+  final req = TerminalOpenRequest(dir: cwd, seq: seq);
+  _terminalCommandRequestExpando[req] = command;
+  return req;
+}
+
+/// Returns any shell command attached to [req] by [createTerminalCommandRequest].
+String? readTerminalCommandRequest(TerminalOpenRequest req) =>
+    _terminalCommandRequestExpando[req];
+
+void _enqueuePendingTabCommand(_TerminalTab tab, String command) {
+  final cmd = normalizeTerminalInjectCommand(command);
+  if (cmd.isEmpty) return;
+  final list = _pendingTabCommandsExpando[tab] ?? <String>[];
+  list.add(cmd);
+  _pendingTabCommandsExpando[tab] = list;
+}
+
+List<String> _takePendingTabCommands(_TerminalTab tab) {
+  final list = _pendingTabCommandsExpando[tab];
+  if (list == null || list.isEmpty) return const <String>[];
+  _pendingTabCommandsExpando[tab] = null;
+  return List<String>.from(list);
+}
+
+void _executeNormalizedTabCommand(
+  _TerminalTab tab,
+  String cmd,
+  void Function(_TerminalTab, String) sendInput,
+) {
+  if (cmd.isEmpty) return;
+  if (tab.history.isEmpty || tab.history.last != cmd) {
+    tab.history.add(cmd);
+    if (tab.history.length > 100) {
+      tab.history.removeAt(0);
+    }
+  }
+  tab.historyIdx = -1;
+  final wireCmd = tab.isWindows ? cmd.replaceAll('\n', '\r\n') : cmd;
+  if (tab.isWindows) {
+    tab.winLine.clear();
+    tab.terminal.write('\r\n\x1b[2mPS> \x1b[0m$wireCmd\r\n');
+  }
+  sendInput(tab, wireCmd + submitTerminator(tab.remoteOs));
+}
+
 class _TerminalTab {
   _TerminalTab({
     required this.id,
@@ -183,12 +240,17 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
   void initState() {
     super.initState();
     var initialCwd = '';
+    String? initialCmd;
     final pending = widget.openDirRequest?.value;
     if (pending != null) {
       _handledOpenSeq = pending.seq;
       initialCwd = pending.dir.trim();
+      initialCmd = readTerminalCommandRequest(pending);
     }
     _tabs.add(_createTab(cwd: initialCwd));
+    if (initialCmd != null) {
+      _enqueuePendingTabCommand(_activeTab, initialCmd);
+    }
     widget.openDirRequest?.addListener(_onOpenDirRequest);
     unawaited(_loadPrefs());
     if (widget.isActiveTab && widget.hostConnected) {
@@ -343,6 +405,25 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
     final req = widget.openDirRequest?.value;
     if (req == null || req.seq == _handledOpenSeq) return;
     _handledOpenSeq = req.seq;
+    final pendingCmd = readTerminalCommandRequest(req);
+    if (pendingCmd != null) {
+      final cmd = normalizeTerminalInjectCommand(pendingCmd);
+      if (cmd.isEmpty) return;
+      final tab = _activeTab;
+      final reqCwd = req.dir.trim();
+      if (tab.ws != null && tab.ready) {
+        _executeNormalizedTabCommand(tab, cmd, _sendInput);
+      } else {
+        if (!tab.connecting && tab.cwd.isEmpty && reqCwd.isNotEmpty) {
+          tab.cwd = reqCwd;
+        }
+        _enqueuePendingTabCommand(tab, cmd);
+        if (!tab.connecting && widget.hostConnected) {
+          unawaited(_connectTab(tab));
+        }
+      }
+      return;
+    }
     _openDirectory(req.dir);
   }
 
@@ -542,6 +623,7 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
       });
     } catch (e) {
       if (!mounted || gen != tab.connectGen) return;
+      _takePendingTabCommands(tab);
       _writeNotice(tab, '[无法连接远程终端: $e]', sgr: '31');
       setState(() {
         tab.connecting = false;
@@ -586,6 +668,10 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
           _writeNotice(tab, '── 已连接新的 ${tab.shellName} 会话 ──', sgr: '2');
         }
         _sendResize(tab);
+        final queued = _takePendingTabCommands(tab);
+        for (final qCmd in queued) {
+          _executeNormalizedTabCommand(tab, qCmd, _sendInput);
+        }
         break;
       case 'exit':
         _writeNotice(tab, '[Shell 已退出 (code=${decoded['code']})，可点击「重开」]');
@@ -772,19 +858,7 @@ class _RemoteTerminalViewState extends State<RemoteTerminalView> {
     if (overrideCmd == null) {
       _cmdCtrl.clear();
     }
-    if (tab.history.isEmpty || tab.history.last != cmd) {
-      tab.history.add(cmd);
-      if (tab.history.length > 100) {
-        tab.history.removeAt(0);
-      }
-    }
-    tab.historyIdx = -1;
-
-    if (tab.isWindows) {
-      tab.winLine.clear();
-      tab.terminal.write('\r\n\x1b[2mPS> \x1b[0m$cmd\r\n');
-    }
-    _sendInput(tab, cmd + submitTerminator(tab.remoteOs));
+    _executeNormalizedTabCommand(tab, cmd, _sendInput);
   }
 
   void _stepHistory(int delta) {

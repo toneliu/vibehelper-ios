@@ -2987,17 +2987,30 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           unawaited(contentCtrl.fetchContent()),
                       onSwitchTab: _switchToTab,
                     )
-                  : NativeChatView(
-                      contentState: contentState,
-                      connected: connected,
-                      compactHeader: true,
-                      onPullDraftToInput: _insertDraft,
-                      onQuoteToChat: (snippet) {
-                        final cur = _inputCtrl.text.trimRight();
-                        final next = cur.isEmpty ? snippet : '$cur\n$snippet';
-                        _insertDraft(next);
+                  : withChatTerminalRunner(
+                      NativeChatView(
+                        contentState: contentState,
+                        connected: connected,
+                        compactHeader: true,
+                        onPullDraftToInput: _insertDraft,
+                        onQuoteToChat: (snippet) {
+                          final cur = _inputCtrl.text.trimRight();
+                          final next = cur.isEmpty ? snippet : '$cur\n$snippet';
+                          _insertDraft(next);
+                        },
+                        scrollToLatestSignal: _chatScrollToLatest,
+                      ),
+                      (code, cwd) {
+                        if (code.trim().isEmpty) return;
+                        _terminalOpenRequest.value =
+                            createTerminalCommandRequest(
+                          command: code,
+                          cwd: cwd ?? '',
+                          seq: ++_terminalOpenSeq,
+                        );
+                        _switchToTab(2);
+                        _showTopNotice('已注入远程终端并执行');
                       },
-                      scrollToLatestSignal: _chatScrollToLatest,
                     ),
             ),
           ),

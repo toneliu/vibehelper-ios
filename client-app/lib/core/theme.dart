@@ -59,7 +59,7 @@ class VibePalette {
     codeBg: Color(0xFF111827),
     codeHeaderBg: Color(0xFF1F2937),
     codeText: Color(0xFFE5E7EB),
-    inlineCodeBg: Color(0xFFEEF2FF),
+    inlineCodeBg: Color(0x1F4338CA),
     inlineCodeText: Color(0xFF4338CA),
     userBubbleBg: Color(0xFFEEF2FF),
     aiCardBg: Color(0xFFFFFFFF),
@@ -81,7 +81,7 @@ class VibePalette {
     codeBg: Color(0xFF060A13),
     codeHeaderBg: Color(0xFF0B1120),
     codeText: Color(0xFFE2E8F0),
-    inlineCodeBg: Color(0xFF152238),
+    inlineCodeBg: Color(0x2938BDF8),
     inlineCodeText: Color(0xFF7DD3FC),
     userBubbleBg: Color(0xFF162447),
     aiCardBg: Color(0xFF0E1629),
@@ -117,6 +117,11 @@ class VibeTheme {
         error: p.danger,
         surface: p.panel,
         onSurface: p.text,
+      ),
+      textSelectionTheme: const TextSelectionThemeData(
+        cursorColor: Color(0xFF4F6BFF),
+        selectionColor: Color(0x612563EB),
+        selectionHandleColor: Color(0xFF2563EB),
       ),
       cardTheme: CardThemeData(
         color: p.panel,
@@ -160,6 +165,11 @@ class VibeTheme {
         error: danger,
         surface: panel,
         onSurface: text,
+      ),
+      textSelectionTheme: const TextSelectionThemeData(
+        cursorColor: Color(0xFF38BDF8),
+        selectionColor: Color(0x7538BDF8),
+        selectionHandleColor: Color(0xFF38BDF8),
       ),
       cardTheme: CardThemeData(
         color: panel,

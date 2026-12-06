@@ -307,10 +307,15 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
       );
     }
 
-    return SelectionArea(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: widgets,
+    return DefaultSelectionStyle.merge(
+      selectionColor:
+          p.isDark ? const Color(0x7538BDF8) : const Color(0x612563EB),
+      cursorColor: p.accent,
+      child: SelectionArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: widgets,
+        ),
       ),
     );
   }
@@ -452,14 +457,18 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.all(10),
-              child: widget.highlightQuery.trim().isEmpty
-                  ? Text(code, style: codeStyle)
-                  : Text.rich(
-                      TextSpan(
-                        style: codeStyle,
-                        children: _highlightText(code, codeStyle, p),
+              child: DefaultSelectionStyle.merge(
+                selectionColor: const Color(0x7538BDF8),
+                cursorColor: const Color(0xFF38BDF8),
+                child: widget.highlightQuery.trim().isEmpty
+                    ? Text(code, style: codeStyle)
+                    : Text.rich(
+                        TextSpan(
+                          style: codeStyle,
+                          children: _highlightText(code, codeStyle, p),
+                        ),
                       ),
-                    ),
+              ),
             ),
           ],
         ),
@@ -687,7 +696,7 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
     final lower = text.toLowerCase();
     final spans = <InlineSpan>[];
     final highlightBg =
-        p.isDark ? const Color(0xFFCA8A04) : const Color(0xFFFEF08A);
+        p.isDark ? const Color(0x61EAB308) : const Color(0x52FACC15);
     final highlightFg = p.isDark ? Colors.white : const Color(0xFF18181B);
     final matchStyle = (style ?? const TextStyle()).copyWith(
       backgroundColor: highlightBg,
@@ -745,11 +754,14 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
       if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
         final code = token.substring(1, token.length - 1);
         final isFile = widget.onTapFileLink != null && _isTappableFileToken(code);
+        final inlineBg = p.inlineCodeBg.a >= 0.99
+            ? (p.isDark ? const Color(0x2938BDF8) : const Color(0x1F4338CA))
+            : p.inlineCodeBg;
         final codeStyle = baseStyle.copyWith(
           fontFamily: 'monospace',
           fontSize: (baseStyle.fontSize ?? 14) - 1.0,
           color: isFile ? p.accent : p.inlineCodeText,
-          backgroundColor: p.inlineCodeBg,
+          backgroundColor: inlineBg,
           decoration: isFile ? TextDecoration.underline : null,
           decorationColor: isFile ? p.accent.withValues(alpha: 0.7) : null,
         );

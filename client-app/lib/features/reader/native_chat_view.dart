@@ -9,6 +9,7 @@ import '../../core/app_settings.dart';
 import '../../core/theme.dart';
 import '../../protocol/messages.dart';
 import '../connection/connection_controller.dart';
+import '../terminal/terminal_helpers.dart';
 import '../windows/window_controller.dart';
 import 'chat_sheets.dart';
 import 'chat_turn_widgets.dart';
@@ -53,6 +54,80 @@ class _JumpLatestState {
 
   @override
   int get hashCode => Object.hash(visible, unreadTurns, hasStreamingUpdate);
+}
+
+final Expando<void Function(String code, String? cwd)>
+    _chatTerminalRunnerExpando =
+    Expando<void Function(String code, String? cwd)>('_chatTerminalRunner');
+
+/// Attaches a mobile remote-terminal runner callback to [view] via [Expando]
+/// without altering [NativeChatView]'s AOT constructor or field layout.
+NativeChatView withChatTerminalRunner(
+  NativeChatView view,
+  void Function(String code, String? cwd) onRunInTerminal,
+) {
+  _chatTerminalRunnerExpando[view] = onRunInTerminal;
+  return view;
+}
+
+Future<void> _dispatchCodeBlockToTerminal(
+  BuildContext context,
+  WidgetRef ref,
+  NativeChatView view,
+  String rawCode, {
+  String? projectPath,
+}) async {
+  if (!view.connected) return;
+  final cmd = normalizeTerminalInjectCommand(rawCode);
+  if (cmd.isEmpty) return;
+  HapticFeedback.mediumImpact();
+
+  final mobileRunner = _chatTerminalRunnerExpando[view];
+  if (mobileRunner != null) {
+    mobileRunner(cmd, projectPath);
+    return;
+  }
+
+  // Desktop fallback (WindowContentPanel has no embedded RemoteTerminalView tab):
+  // prefer an open terminal window on the Host if available.
+  final winState = ref.read(windowControllerProvider);
+  final selected = winState.selectedWindow;
+  WindowInfo? termWin =
+      (selected != null && selected.isTerminal) ? selected : null;
+  if (termWin == null) {
+    for (final w in winState.windows) {
+      if (w.isTerminal) {
+        termWin = w;
+        break;
+      }
+    }
+  }
+  if (termWin != null) {
+    final res = await ref.read(hostActionProvider).injectText(
+          text: cmd,
+          targetWindowId: termWin.id,
+          targetWindowTitle: '[${termWin.app}] ${termWin.title}',
+          source: 'code_block_terminal',
+          autoEnter: true,
+        );
+    if (context.mounted && res != null && res.ok) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text('已注入终端窗口并执行：${termWin.title}'),
+          duration: const Duration(milliseconds: 1500),
+        ),
+      );
+    }
+    return;
+  }
+  if (context.mounted) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(
+        content: Text('未检测到打开的远端终端窗口'),
+        duration: Duration(milliseconds: 1600),
+      ),
+    );
+  }
 }
 
 /// Native mobile-style AI conversation reader with:
@@ -990,8 +1065,16 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                                       )
                                   : null,
                               onRunCode: connected
-                                  ? (code) => _sendQuickPrompt(context, code,
-                                      autoSend: false)
+                                  ? (code) => unawaited(
+                                        _dispatchCodeBlockToTerminal(
+                                          context,
+                                          ref,
+                                          widget,
+                                          code,
+                                          projectPath:
+                                              activeSession?.projectPath,
+                                        ),
+                                      )
                                   : null,
                             );
                           },

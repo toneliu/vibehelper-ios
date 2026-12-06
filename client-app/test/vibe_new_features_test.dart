@@ -8,14 +8,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vibehelper_client/core/app_settings.dart';
+import 'package:vibehelper_client/core/theme.dart';
 import 'package:vibehelper_client/core/vibe_socket_client.dart';
 import 'package:vibehelper_client/features/connection/connection_controller.dart';
 import 'package:vibehelper_client/features/mobile/dev_ports_sheet.dart';
 import 'package:vibehelper_client/features/mobile/git_changes_sheet.dart';
 import 'package:vibehelper_client/features/mobile/mobile_composer_widgets.dart';
-import 'package:vibehelper_client/features/reader/code_file_preview_sheet.dart';
-import 'package:vibehelper_client/features/reader/vibe_markdown_view.dart';
+import 'package:vibehelper_client/features/reader/native_chat_view.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
+import 'package:vibehelper_client/features/terminal/remote_terminal_view.dart';
+import 'package:vibehelper_client/features/terminal/terminal_helpers.dart';
 import 'package:vibehelper_client/protocol/messages.dart';
 
 bool _tapTextSpan(InlineSpan root, String needle) {
@@ -645,5 +647,286 @@ void main() {
         expect(scrollCtrl.offset, lessThan(scrollCtrl.position.maxScrollExtent));
       },
     );
+  });
+
+  group('Code block inject-to-terminal', () {
+    test('normalizeTerminalInjectCommand trims blanks and strips uniform \$ prompts', () {
+      expect(normalizeTerminalInjectCommand('\n\n  echo \$HOME  \n\n'), 'echo \$HOME');
+      expect(
+        normalizeTerminalInjectCommand('\n\$ cd colab\r\n\$ python3 run.py --fast\n\n'),
+        'cd colab\npython3 run.py --fast',
+      );
+      expect(
+        normalizeTerminalInjectCommand('  \$ echo only_first\necho second'),
+        '  \$ echo only_first\necho second',
+      );
+    });
+
+    testWidgets(
+      'NativeChatView onRunCode invokes terminal runner instead of composer draft',
+      (tester) async {
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        String? pulledDraft;
+        String? injectedCode;
+        String? injectedCwd;
+
+        final contentState = WindowContentState(
+          content: const WindowContentMessage(
+            activeSessionId: 's1',
+            sessions: [
+              AgentSessionItem(
+                id: 's1',
+                title: 'Debug',
+                projectPath: '/home/zm002/work',
+              ),
+            ],
+            dialogBlocks: [
+              DialogBlockItem(
+                role: 'assistant',
+                text: '运行下面命令验证：\n```bash\necho hi_remote\n```',
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: Scaffold(
+                body: withChatTerminalRunner(
+                  NativeChatView(
+                    contentState: contentState,
+                    connected: true,
+                    compactHeader: true,
+                    onPullDraftToInput: (draft) => pulledDraft = draft,
+                  ),
+                  (code, cwd) {
+                    injectedCode = code;
+                    injectedCwd = cwd;
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final btn = find.text('注入远端');
+        expect(btn, findsOneWidget);
+        await tester.ensureVisible(btn);
+        await tester.tap(btn);
+        await tester.pump();
+
+        expect(injectedCode, 'echo hi_remote');
+        expect(injectedCwd, '/home/zm002/work');
+        expect(pulledDraft, isNull);
+      },
+    );
+
+    testWidgets(
+      'RemoteTerminalView executes injected command on cold start and warm active tab',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        HttpServer? server;
+        WebSocket? serverWs;
+        final wsConnected = Completer<String?>();
+        final firstInput = Completer<String>();
+        final secondInput = Completer<String>();
+
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            if (req.uri.path == '/ws/terminal') {
+              final ws = await WebSocketTransformer.upgrade(req);
+              serverWs = ws;
+              ws.listen((raw) {
+                if (raw is! String) return;
+                final msg = jsonDecode(raw) as Map<String, dynamic>;
+                if (msg['type'] == 'input') {
+                  final data = (msg['data'] as String?) ?? '';
+                  if (!firstInput.isCompleted) {
+                    firstInput.complete(data);
+                  } else if (!secondInput.isCompleted) {
+                    secondInput.complete(data);
+                  }
+                }
+              });
+              if (!wsConnected.isCompleted) {
+                wsConnected.complete(req.uri.queryParameters['cwd']);
+              }
+            } else {
+              req.response.statusCode = 404;
+              await req.response.close();
+            }
+          });
+        });
+
+        final openDirNotifier = ValueNotifier<TerminalOpenRequest?>(null);
+        addTearDown(() async {
+          openDirNotifier.dispose();
+          await tester.runAsync(() async {
+            await serverWs?.close();
+            await server?.close(force: true);
+          });
+        });
+
+        Widget buildTerminal({required bool active}) {
+          return MaterialApp(
+            home: Scaffold(
+              body: RemoteTerminalView(
+                wsUrl: 'ws://127.0.0.1:${server!.port}/ws',
+                token: 'test-token',
+                hostConnected: true,
+                isActiveTab: active,
+                hostOs: 'linux',
+                palette: VibePalette.dark,
+                openDirRequest: openDirNotifier,
+              ),
+            ),
+          );
+        }
+
+        // Cold terminal tab before ever visiting Tab 2 (`终端`).
+        await tester.pumpWidget(buildTerminal(active: false));
+        await tester.pump();
+
+        // Trigger `注入远端` and switch to Tab 2 simultaneously.
+        openDirNotifier.value = createTerminalCommandRequest(
+          command: '\$ python3 main.py --check\n',
+          cwd: '/tmp/proj',
+          seq: 1,
+        );
+        await tester.pumpWidget(buildTerminal(active: true));
+
+        for (int i = 0; i < 80 && !wsConnected.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        expect(wsConnected.isCompleted, isTrue);
+        final cwdParam = await wsConnected.future;
+        expect(cwdParam, '/tmp/proj');
+
+        await tester.runAsync(() async {
+          serverWs!.add(jsonEncode(<String, dynamic>{
+            'type': 'ready',
+            'shell': 'bash',
+            'os': 'linux',
+            'cwd': '/tmp/proj',
+          }));
+        });
+        for (int i = 0; i < 80 && !firstInput.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        expect(firstInput.isCompleted, isTrue);
+        expect(await firstInput.future, 'python3 main.py --check\r');
+
+        // While already connected & ready, inject a second command on the active tab.
+        openDirNotifier.value = createTerminalCommandRequest(
+          command: 'ls -la',
+          cwd: '/tmp/proj',
+          seq: 2,
+        );
+        for (int i = 0; i < 80 && !secondInput.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        expect(secondInput.isCompleted, isTrue);
+        expect(await secondInput.future, 'ls -la\r');
+        await tester.runAsync(() async {
+          await serverWs?.close();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        });
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      },
+    );
+  });
+
+  group('Chat selection highlight visibility on pre-highlighted spans', () {
+    void collectSpansWithBackground(
+      InlineSpan root,
+      List<TextSpan> out,
+    ) {
+      root.visitChildren((span) {
+        if (span is TextSpan && span.style?.backgroundColor != null) {
+          out.add(span);
+        }
+        return true;
+      });
+    }
+
+    for (final brightness in [Brightness.light, Brightness.dark]) {
+      testWidgets(
+        'uses translucent highlight backgrounds and high-contrast selectionColor (${brightness.name})',
+        (tester) async {
+          final isDark = brightness == Brightness.dark;
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: isDark ? VibeTheme.dark() : VibeTheme.light(),
+              home: const Scaffold(
+                body: VibeMarkdownView(
+                  data:
+                      'Check `client-app/lib/main.dart` and targetToken:\n```bash\necho test\n```',
+                  highlightQuery: 'targetToken',
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+
+          final richTexts = tester
+              .widgetList<RichText>(find.byType(RichText))
+              .toList();
+          expect(richTexts, isNotEmpty);
+
+          final bgSpans = <TextSpan>[];
+          bool sawTextSelectionColor = false;
+          bool sawCodeBlockDarkSelection = false;
+          for (final rt in richTexts) {
+            final root = rt.text;
+            final isIconGlyph = root is TextSpan &&
+                root.style?.fontFamily == 'MaterialIcons';
+            if (!isIconGlyph) {
+              final selColor = rt.selectionColor;
+              if (selColor != null) {
+                sawTextSelectionColor = true;
+                expect(selColor.a, greaterThanOrEqualTo(0.35));
+                if (selColor == const Color(0x7538BDF8)) {
+                  sawCodeBlockDarkSelection = true;
+                }
+              }
+            }
+            collectSpansWithBackground(rt.text, bgSpans);
+          }
+
+          expect(sawTextSelectionColor, isTrue);
+          expect(bgSpans, isNotEmpty);
+          expect(sawCodeBlockDarkSelection, isTrue);
+          for (final span in bgSpans) {
+            final bg = span.style!.backgroundColor!;
+            expect(
+              bg.a,
+              lessThan(0.50),
+              reason:
+                  'Opaque span background hides RenderParagraph selection: "${span.text}" ($bg)',
+            );
+          }
+        },
+      );
+    }
   });
 }
