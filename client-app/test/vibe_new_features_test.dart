@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -235,5 +237,252 @@ void main() {
       expect(resolved.fullText, contains('first question'));
       expect(resolved.fullText, contains('second answer'));
     });
+  });
+
+  group('Image & binary preview helpers and sheets', () {
+    test('extension classifiers categorize images, media, and binaries', () {
+      expect(isImagePreviewExt('png'), isTrue);
+      expect(isImagePreviewExt('.JPG'), isTrue);
+      expect(isImagePreviewExt('dart'), isFalse);
+
+      expect(isMediaPlayableExt('mp4'), isTrue);
+      expect(isMediaPlayableExt('m4a'), isTrue);
+      expect(isMediaPlayableExt('png'), isFalse);
+
+      expect(isKnownBinaryExt('pdf'), isTrue);
+      expect(isKnownBinaryExt('.ZIP'), isTrue);
+      expect(isKnownBinaryExt('mp4'), isTrue);
+      expect(isKnownBinaryExt('py'), isFalse);
+    });
+
+    testWidgets('openCodeFilePreviewSheet renders InteractiveViewer for PNG', (
+      tester,
+    ) async {
+      final prevHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+      final pngBytes = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=',
+      );
+      HttpServer? server;
+      String? requestedPath;
+      String? requestedApi;
+      final served = Completer<void>();
+
+      await tester.runAsync(() async {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server!.listen((req) async {
+          requestedApi = req.uri.path;
+          requestedPath = req.uri.queryParameters['path'];
+          if (req.uri.path == '/api/media') {
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType('image', 'png');
+            req.response.add(pngBytes);
+          } else {
+            req.response.statusCode = 404;
+          }
+          await req.response.close();
+          if (!served.isCompleted) served.complete();
+        });
+      });
+      addTearDown(() async {
+        await tester.runAsync(() async {
+          await server?.close(force: true);
+        });
+      });
+
+      final hostBase = 'http://127.0.0.1:${server!.port}';
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () {
+                  unawaited(
+                    openCodeFilePreviewSheet(
+                      ctx,
+                      hostHttpBase: hostBase,
+                      hostToken: 'tok',
+                      rawPath: '/tmp/17_ai_selector_v2.png',
+                    ),
+                  );
+                },
+                child: const Text('OpenPNG'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OpenPNG'));
+      await tester.pump();
+      for (int i = 0; i < 60 && !served.isCompleted; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      for (int i = 0; i < 20 && find.byType(InteractiveViewer).evaluate().isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 25));
+      }
+      await tester.pumpAndSettle();
+
+      expect(requestedApi, '/api/media');
+      expect(requestedPath, '/tmp/17_ai_selector_v2.png');
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.textContaining('二进制文件'), findsNothing);
+      expect(find.text('重试'), findsNothing);
+    });
+
+    testWidgets(
+      'openCodeFilePreviewSheet shows download card for PDF and binary fallback',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+        HttpServer? server;
+        final previewHandled = Completer<void>();
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            if (req.uri.path == '/api/files/preview') {
+              req.response.statusCode = 400;
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'ok': false,
+                  'message': '该文件为二进制文件，暂不支持文本预览，请直接下载或打开',
+                }),
+              );
+              await req.response.close();
+              if (!previewHandled.isCompleted) previewHandled.complete();
+              return;
+            }
+            req.response.statusCode = 404;
+            await req.response.close();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await server?.close(force: true);
+          });
+        });
+
+        final hostBase = 'http://127.0.0.1:${server!.port}';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: [
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          openCodeFilePreviewSheet(
+                            ctx,
+                            hostHttpBase: hostBase,
+                            hostToken: 'tok',
+                            rawPath: '/tmp/report.pdf',
+                          ),
+                        );
+                      },
+                      child: const Text('OpenPDF'),
+                    ),
+                  ),
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          openCodeFilePreviewSheet(
+                            ctx,
+                            hostHttpBase: hostBase,
+                            hostToken: 'tok',
+                            rawPath: '/tmp/model_weights.bin',
+                          ),
+                        );
+                      },
+                      child: const Text('OpenBIN'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('OpenPDF'));
+        await tester.pumpAndSettle();
+        expect(find.text('下载并打开'), findsOneWidget);
+        expect(find.text('引用到对话'), findsOneWidget);
+        expect(find.text('重试'), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.close_rounded));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('OpenBIN'));
+        await tester.pump();
+        for (int i = 0; i < 60 && !previewHandled.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        for (int i = 0; i < 20 && find.text('下载并打开').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+
+        expect(find.text('下载并打开'), findsOneWidget);
+        expect(find.text('引用到对话'), findsOneWidget);
+        expect(find.text('重试'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'VibeMarkdownView fires onTapFileLink for inline png token and markdown image link',
+      (tester) async {
+        final tapped = <String>[];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: VibeMarkdownView(
+                data:
+                    '截图 `17_ai_selector_v2.png` 和 ![](file:///tmp/17_ai_selector_v2.png)',
+                onTapFileLink: tapped.add,
+              ),
+            ),
+          ),
+        );
+
+        final richTexts = tester
+            .widgetList<RichText>(find.byType(RichText))
+            .toList();
+        expect(richTexts, isNotEmpty);
+
+        bool hitInline = false;
+        bool hitMdImg = false;
+        for (final rt in richTexts) {
+          if (_tapTextSpan(rt.text, '17_ai_selector_v2.png')) {
+            hitInline = true;
+          }
+          if (_tapTextSpan(rt.text, '🖼')) {
+            hitMdImg = true;
+          }
+        }
+        expect(hitInline, isTrue);
+        expect(hitMdImg, isTrue);
+        expect(tapped, contains('17_ai_selector_v2.png'));
+        expect(tapped, contains('file:///tmp/17_ai_selector_v2.png'));
+      },
+    );
   });
 }

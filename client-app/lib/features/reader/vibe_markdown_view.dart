@@ -47,7 +47,7 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
       r'^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$',
       caseSensitive: false);
   static final RegExp _inlineRe = RegExp(
-    r'(`[^`\n]+`)|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(~~[^~\n]+~~)|(\[[^\]\n]+\]\([^)\n]+\))|(\*[^*\n]+\*)',
+    r'(`[^`\n]+`)|(\*\*[^*\n]+\*\*|__[^_\n]+__)|(~~[^~\n]+~~)|(!?\[[^\]\n]*\]\([^)\n]+\))|(\*[^*\n]+\*)',
   );
   static final RegExp _lineSuffixRe =
       RegExp(r'(?:#[Ll]\d+(?:-[Ll]?\d+)?|:\d+(?:-\d+|:\d+)?)$');
@@ -71,6 +71,25 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
     '.go',
     '.sql',
     '.toml',
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.gif',
+    '.bmp',
+    '.heic',
+    '.svg',
+    '.pdf',
+    '.mp4',
+    '.mov',
+    '.mp3',
+    '.wav',
+    '.m4a',
+    '.zip',
+    '.txt',
+    '.log',
+    '.csv',
+    '.xml',
   ];
 
   final List<TapGestureRecognizer> _recognizers = [];
@@ -757,10 +776,22 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
           color: p.muted,
         );
         spans.addAll(_highlightText(inner, strikeStyle, p));
-      } else if (token.startsWith('[') && token.contains('](')) {
+      } else if ((token.startsWith('![') || token.startsWith('[')) &&
+          token.contains('](')) {
+        final isImage = token.startsWith('![');
         final closeBracket = token.indexOf('](');
-        final label = token.substring(1, closeBracket);
+        final rawLabel = token.substring(isImage ? 2 : 1, closeBracket).trim();
         final url = token.substring(closeBracket + 2, token.length - 1).trim();
+        final segs = url
+            .split('#')
+            .first
+            .split(RegExp(r'[\\/]'))
+            .where((e) => e.isNotEmpty)
+            .toList();
+        final fallbackLabel =
+            segs.isNotEmpty ? segs.last : (isImage ? '查看图片' : url);
+        final labelText = rawLabel.isNotEmpty ? rawLabel : fallbackLabel;
+        final displayLabel = isImage ? '🖼 $labelText' : labelText;
         TapGestureRecognizer? rec;
         if (_isFileLinkUrl(url)) {
           if (widget.onTapFileLink != null) {
@@ -779,7 +810,7 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
           decoration: TextDecoration.underline,
           fontWeight: FontWeight.w600,
         );
-        spans.addAll(_highlightText(label, linkStyle, p, recognizer: rec));
+        spans.addAll(_highlightText(displayLabel, linkStyle, p, recognizer: rec));
       } else if (token.startsWith('*') &&
           token.endsWith('*') &&
           token.length >= 2) {

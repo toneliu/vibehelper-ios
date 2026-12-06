@@ -411,7 +411,36 @@ class _RemoteFilesPageState extends State<RemoteFilesPage> {
       if (!mounted) return;
       setState(() => _busyAction = false);
       if (status != 200 || decoded['ok'] != true) {
-        _snack(_httpErrorMessage(status, decoded, '无法预览该文件'));
+        final msg = _httpErrorMessage(status, decoded, '无法预览该文件');
+        if (status == 400 && msg.contains('二进制文件')) {
+          final shouldDownload = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              backgroundColor: p.panel,
+              title: Text(name, style: TextStyle(fontSize: 15, color: p.text)),
+              content: Text(
+                '该文件为二进制/媒体文件，不支持文本预览。是否下载并用系统应用打开？',
+                style: TextStyle(fontSize: 13, color: p.text, height: 1.4),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                FilledButton.icon(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: const Text('下载并打开'),
+                ),
+              ],
+            ),
+          );
+          if (shouldDownload == true && mounted) {
+            await _downloadAndOpen(path: path, name: name);
+          }
+          return;
+        }
+        _snack(msg);
         return;
       }
       data = Map<String, dynamic>.from((decoded['data'] as Map?) ?? const {});

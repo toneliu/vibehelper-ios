@@ -2,13 +2,111 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
 import 'code_highlighter.dart';
+import 'media_attachments.dart';
+
+const Set<String> kPreviewImageExts = {
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'bmp',
+  'ico',
+  'wbmp',
+  'heic',
+  'heif',
+};
+
+const Set<String> kPreviewVideoExts = {
+  'mp4',
+  'mov',
+  'm4v',
+  'webm',
+  'mkv',
+  'avi',
+  '3gp',
+};
+
+const Set<String> kPreviewAudioExts = {
+  'mp3',
+  'wav',
+  'm4a',
+  'aac',
+  'ogg',
+  'oga',
+  'opus',
+  'flac',
+  'amr',
+  'caf',
+};
+
+const Set<String> kPreviewBinaryExts = {
+  'pdf',
+  'zip',
+  'tar',
+  'gz',
+  'tgz',
+  'bz2',
+  'xz',
+  '7z',
+  'rar',
+  'apk',
+  'ipa',
+  'exe',
+  'dll',
+  'so',
+  'dylib',
+  'dmg',
+  'iso',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx',
+  'epub',
+  'sqlite',
+  'db',
+  'wasm',
+  'pyc',
+  'class',
+  'jar',
+  'ttf',
+  'otf',
+  'woff',
+  'woff2',
+};
+
+String _normExt(String ext) {
+  final s = ext.trim().toLowerCase();
+  return s.startsWith('.') ? s.substring(1) : s;
+}
+
+bool isImagePreviewExt(String ext) => kPreviewImageExts.contains(_normExt(ext));
+
+bool isMediaPlayableExt(String ext) {
+  final n = _normExt(ext);
+  return kPreviewVideoExts.contains(n) || kPreviewAudioExts.contains(n);
+}
+
+bool isKnownBinaryExt(String ext) {
+  final n = _normExt(ext);
+  return kPreviewVideoExts.contains(n) ||
+      kPreviewAudioExts.contains(n) ||
+      kPreviewBinaryExts.contains(n);
+}
 
 /// Parses file link targets such as:
 /// - `file:///path/to/file#L10-L20`
@@ -175,6 +273,7 @@ class _CodeFilePreviewSheet extends StatefulWidget {
 
 class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
   static const double _lineHeight = 21.0;
+  static const int _maxImagePreviewBytes = 32 * 1024 * 1024;
 
   final ScrollController _vScrollCtrl = ScrollController();
   final ScrollController _hScrollCtrl = ScrollController();
@@ -188,6 +287,10 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
   bool _truncated = false;
   int _maxDisplayCols = 80;
   bool _copiedAll = false;
+  Uint8List? _imageBytes;
+  bool _isBinaryFile = false;
+  bool _downloading = false;
+  final TransformationController _zoomCtrl = TransformationController();
 
   @override
   void initState() {
@@ -201,6 +304,7 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
   void dispose() {
     _vScrollCtrl.dispose();
     _hScrollCtrl.dispose();
+    _zoomCtrl.dispose();
     super.dispose();
   }
 
@@ -209,10 +313,59 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
     return segs.isEmpty ? path : segs.last;
   }
 
+  static final RegExp _winDriveRe = RegExp(r'^[A-Za-z]:[/\\]');
+
   static String _extensionOf(String name) {
     final dot = name.lastIndexOf('.');
     if (dot < 0 || dot + 1 >= name.length) return '';
     return name.substring(dot + 1).toLowerCase();
+  }
+
+  static bool _isRelativePath(String path) {
+    final p = path.trim();
+    if (p.isEmpty) return false;
+    return !p.startsWith('/') &&
+        !p.startsWith('~') &&
+        !p.startsWith(r'\\') &&
+        !_winDriveRe.hasMatch(p);
+  }
+
+  static String _joinBaseDir(String baseDir, String relPath) {
+    final sep = baseDir.contains('\\') && !baseDir.contains('/') ? '\\' : '/';
+    final b = baseDir.trim().replaceAll(RegExp(r'[/\\]+$'), '');
+    final r = relPath.trim().replaceFirst(RegExp(r'^\.(?:[/\\])'), '');
+    if (b.isEmpty) return r;
+    if (r.isEmpty) return b;
+    return '$b$sep$r';
+  }
+
+  List<(String, String?)> _candidateMediaPaths() {
+    final raw = widget.filePath.trim();
+    final baseDir = widget.baseDir?.trim();
+    if (baseDir != null && baseDir.isNotEmpty && _isRelativePath(raw)) {
+      return [
+        (_joinBaseDir(baseDir, raw), baseDir),
+        (raw, baseDir),
+      ];
+    }
+    return [(raw, (baseDir != null && baseDir.isNotEmpty) ? baseDir : null)];
+  }
+
+  Uri _buildMediaUri(
+    String base,
+    String targetPath, {
+    String? baseDir,
+    bool download = false,
+    bool includeTokenQuery = false,
+  }) {
+    final token = widget.hostToken.trim();
+    final query = <String, String>{
+      'path': targetPath,
+      if (baseDir != null && baseDir.isNotEmpty) 'base_dir': baseDir,
+      if (download) 'download': '1',
+      if (includeTokenQuery && token.isNotEmpty) 'token': token,
+    };
+    return Uri.parse('$base/api/media').replace(queryParameters: query);
   }
 
   static int _estimateCols(String line) {
@@ -228,6 +381,9 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
     setState(() {
       _loading = true;
       _error = null;
+      _imageBytes = null;
+      _isBinaryFile = false;
+      _zoomCtrl.value = Matrix4.identity();
     });
 
     final base = widget.hostHttpBase.trim().replaceFirst(RegExp(r'/+$'), '');
@@ -235,6 +391,25 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
       setState(() {
         _loading = false;
         _error = base.isEmpty ? '尚未连接主机，无法预览文件' : '文件路径无效';
+      });
+      return;
+    }
+
+    final ext = _extensionOf(widget.filePath);
+    if (isImagePreviewExt(ext)) {
+      await _fetchImagePreview(base);
+      return;
+    }
+
+    final candidates = _candidateMediaPaths();
+    if (isKnownBinaryExt(ext)) {
+      final preferredPath = candidates.first.$1;
+      setState(() {
+        _loading = false;
+        _error = null;
+        _isBinaryFile = true;
+        _resolvedPath = preferredPath;
+        _fileName = _basename(preferredPath);
       });
       return;
     }
@@ -300,6 +475,19 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
         _scheduleJumpToTargetLine();
       } else {
         final msg = (map['message'] as String?)?.trim();
+        if (resp.statusCode == 400 &&
+            msg != null &&
+            msg.contains('二进制文件')) {
+          final fallbackPath = candidates.first.$1;
+          setState(() {
+            _loading = false;
+            _error = null;
+            _isBinaryFile = true;
+            _resolvedPath = fallbackPath;
+            _fileName = _basename(fallbackPath);
+          });
+          return;
+        }
         setState(() {
           _loading = false;
           _error = (msg != null && msg.isNotEmpty)
@@ -328,6 +516,291 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<void> _fetchImagePreview(String base) async {
+    final token = widget.hostToken.trim();
+    final candidates = _candidateMediaPaths();
+    final client = createPinnedHttpClient(
+      pinnedCertSha256: widget.tlsCertSha256,
+      connectionTimeout: const Duration(seconds: 8),
+    );
+
+    try {
+      String? lastErr;
+      for (int i = 0; i < candidates.length; i++) {
+        final (candPath, baseDir) = candidates[i];
+        final uri = _buildMediaUri(
+          base,
+          candPath,
+          baseDir: baseDir,
+          includeTokenQuery: true,
+        );
+        final req = await client.getUrl(uri);
+        applyAuthHeaders(req, token);
+        final resp = await req.close().timeout(const Duration(seconds: 20));
+
+        if (resp.statusCode == 200) {
+          if (resp.contentLength > _maxImagePreviewBytes) {
+            await resp.drain<void>().catchError((_) {});
+            if (!mounted) return;
+            setState(() {
+              _loading = false;
+              _error = null;
+              _isBinaryFile = true;
+              _resolvedPath = candPath;
+              _fileName = _basename(candPath);
+            });
+            return;
+          }
+          final builder = BytesBuilder(copy: false);
+          int total = 0;
+          bool overflow = false;
+          await for (final chunk
+              in resp.timeout(const Duration(seconds: 20))) {
+            total += chunk.length;
+            if (total > _maxImagePreviewBytes) {
+              overflow = true;
+              break;
+            }
+            builder.add(chunk);
+          }
+          if (!mounted) return;
+          if (overflow) {
+            setState(() {
+              _loading = false;
+              _error = null;
+              _isBinaryFile = true;
+              _resolvedPath = candPath;
+              _fileName = _basename(candPath);
+            });
+            return;
+          }
+          final bytes = builder.takeBytes();
+          if (bytes.isEmpty) {
+            lastErr = '图片文件为空';
+            continue;
+          }
+          setState(() {
+            _loading = false;
+            _error = null;
+            _imageBytes = bytes;
+            _resolvedPath = candPath;
+            _fileName = _basename(candPath);
+          });
+          return;
+        }
+
+        final errBody = await utf8.decoder
+            .bind(resp)
+            .join()
+            .timeout(const Duration(seconds: 5))
+            .catchError((_) => '');
+        if (!mounted) return;
+
+        if (resp.statusCode == 404 && i + 1 < candidates.length) {
+          continue;
+        }
+
+        String? detail;
+        try {
+          final parsed = jsonDecode(errBody);
+          if (parsed is Map) {
+            detail = (parsed['message'] ?? parsed['detail'])?.toString().trim();
+          }
+        } catch (_) {}
+
+        lastErr = switch (resp.statusCode) {
+          401 => '未授权：主机令牌无效 (HTTP 401)',
+          403 => '主机拒绝访问受保护路径 (HTTP 403)',
+          404 => '图片文件不存在 (HTTP 404)',
+          _ => (detail != null && detail.isNotEmpty)
+              ? detail
+              : '加载图片失败 (HTTP ${resp.statusCode})',
+        };
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = lastErr ?? '加载图片失败';
+      });
+    } on TimeoutException {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '加载图片超时，请检查主机连接';
+      });
+    } on SocketException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '无法连接到主机: ${e.message}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '加载图片失败: $e';
+      });
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _downloadAndOpenFile() async {
+    if (_downloading) return;
+    final base = widget.hostHttpBase.trim().replaceFirst(RegExp(r'/+$'), '');
+    if (base.isEmpty) return;
+
+    final candidates = _candidateMediaPaths();
+    final targetPath = _resolvedPath.isNotEmpty
+        ? _resolvedPath
+        : candidates.first.$1;
+    final baseDir = widget.baseDir?.trim();
+    final displayName =
+        _fileName.isNotEmpty ? _fileName : _basename(targetPath);
+
+    if (kIsWeb || (!Platform.isAndroid && !Platform.isIOS)) {
+      final url = _buildMediaUri(
+        base,
+        targetPath,
+        baseDir: (baseDir != null && baseDir.isNotEmpty) ? baseDir : null,
+        download: true,
+        includeTokenQuery: true,
+      );
+      final ok = await launchUrl(url, mode: LaunchMode.externalApplication)
+          .catchError((_) => false);
+      if (!ok && mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('无法打开下载链接')),
+        );
+      }
+      return;
+    }
+
+    setState(() => _downloading = true);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text('正在下载 $displayName…'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+
+    final client = createPinnedHttpClient(
+      pinnedCertSha256: widget.tlsCertSha256,
+      connectionTimeout: const Duration(seconds: 8),
+    );
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dlDir =
+          Directory('${docs.path}${Platform.pathSeparator}Downloads');
+      if (!await dlDir.exists()) {
+        await dlDir.create(recursive: true);
+      }
+      final cleaned =
+          displayName.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
+      final safeName = cleaned.isEmpty ? 'download.bin' : cleaned;
+      final outFile = File('${dlDir.path}${Platform.pathSeparator}$safeName');
+
+      final cachedBytes = _imageBytes;
+      if (cachedBytes != null && cachedBytes.isNotEmpty) {
+        await outFile.writeAsBytes(cachedBytes, flush: true);
+      } else {
+        final token = widget.hostToken.trim();
+        final pathsToTry = <(String, String?)>[
+          (_resolvedPath, (baseDir != null && baseDir.isNotEmpty) ? baseDir : null),
+          for (final c in candidates)
+            if (c.$1 != _resolvedPath) c,
+        ];
+        HttpClientResponse? okResp;
+        int lastCode = 0;
+        for (int i = 0; i < pathsToTry.length; i++) {
+          final (candPath, candBase) = pathsToTry[i];
+          if (candPath.trim().isEmpty) continue;
+          final uri = _buildMediaUri(
+            base,
+            candPath,
+            baseDir: candBase,
+            download: true,
+            includeTokenQuery: true,
+          );
+          final req = await client.getUrl(uri);
+          applyAuthHeaders(req, token);
+          final resp = await req.close().timeout(const Duration(seconds: 30));
+          lastCode = resp.statusCode;
+          if (resp.statusCode == 200) {
+            okResp = resp;
+            break;
+          }
+          await resp.drain<void>().catchError((_) {});
+          if (resp.statusCode != 404) break;
+        }
+        if (okResp == null) {
+          throw HttpException('HTTP $lastCode');
+        }
+        final tmp = File('${outFile.path}.part');
+        final sink = tmp.openWrite();
+        await okResp.pipe(sink);
+        if (await outFile.exists()) await outFile.delete();
+        await tmp.rename(outFile.path);
+      }
+
+      if (!mounted) return;
+      messenger?.hideCurrentSnackBar();
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(
+            Platform.isIOS
+                ? '已保存到「文件」App › VibeHelper › Downloads'
+                : '已保存：${outFile.path}',
+          ),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+      final openRes = await OpenFilex.open(outFile.path);
+      if (openRes.type != ResultType.done && mounted) {
+        messenger?.showSnackBar(
+          SnackBar(content: Text('没有可打开该文件的应用：${openRes.message}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        messenger?.hideCurrentSnackBar();
+        messenger?.showSnackBar(SnackBar(content: Text('下载失败：$e')));
+      }
+    } finally {
+      client.close(force: true);
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  Future<void> _openMediaPlayer() async {
+    final base = widget.hostHttpBase.trim().replaceFirst(RegExp(r'/+$'), '');
+    if (base.isEmpty) return;
+    final candidates = _candidateMediaPaths();
+    final targetPath = _resolvedPath.isNotEmpty
+        ? _resolvedPath
+        : candidates.first.$1;
+    final baseDir = widget.baseDir?.trim();
+    final mediaUrl = _buildMediaUri(
+      base,
+      targetPath,
+      baseDir: (baseDir != null && baseDir.isNotEmpty) ? baseDir : null,
+      includeTokenQuery: true,
+    ).toString();
+    final ext = _extensionOf(_fileName);
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => MediaPlayerPage(
+          url: mediaUrl,
+          title: _fileName.isNotEmpty ? _fileName : '媒体播放',
+          isAudio: kPreviewAudioExts.contains(_normExt(ext)),
+          onDownload: (_) => _downloadAndOpenFile(),
+        ),
+      ),
+    );
   }
 
   void _scheduleJumpToTargetLine() {
@@ -394,6 +867,113 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
     }
   }
 
+  IconData _headerIcon(String ext, bool isCode) {
+    if (isImagePreviewExt(ext) || _imageBytes != null) {
+      return Icons.image_outlined;
+    }
+    if (isMediaPlayableExt(ext)) return Icons.play_circle_outline_rounded;
+    if (_isBinaryFile) return Icons.inventory_2_outlined;
+    return isCode ? Icons.code_rounded : Icons.description_outlined;
+  }
+
+  void _toggleDoubleTapZoom() {
+    if (_zoomCtrl.value != Matrix4.identity()) {
+      _zoomCtrl.value = Matrix4.identity();
+    } else {
+      _zoomCtrl.value = Matrix4.diagonal3Values(2.4, 2.4, 1.0);
+    }
+  }
+
+  Widget _buildHeaderActions(VibePalette p) {
+    if (_imageBytes != null) {
+      final sizeLabel = formatFileSize(_imageBytes!.length);
+      return Row(
+        children: [
+          OutlinedButton.icon(
+            onPressed: _downloading ? null : _downloadAndOpenFile,
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              side: BorderSide(color: p.border),
+            ),
+            icon: _downloading
+                ? SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: p.accent,
+                    ),
+                  )
+                : Icon(Icons.download_rounded, size: 14, color: p.text),
+            label: Text(
+              _downloading ? '下载中...' : '下载 / 打开',
+              style: TextStyle(fontSize: 12, color: p.text),
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            onPressed: _quoteToChat,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              backgroundColor: p.accent,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+            ),
+            icon: const Icon(Icons.send_rounded, size: 14),
+            label: const Text('引用到对话', style: TextStyle(fontSize: 12)),
+          ),
+          const Spacer(),
+          Text(
+            sizeLabel.isNotEmpty ? '$sizeLabel · 双指缩放' : '双指缩放',
+            style: TextStyle(fontSize: 11, color: p.muted),
+          ),
+        ],
+      );
+    }
+    return Row(
+      children: [
+        OutlinedButton.icon(
+          onPressed: _copyAll,
+          style: OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            side: BorderSide(color: p.border),
+          ),
+          icon: Icon(
+            _copiedAll ? Icons.check_rounded : Icons.copy_rounded,
+            size: 14,
+            color: _copiedAll ? p.success : p.text,
+          ),
+          label: Text(
+            _copiedAll ? '已复制' : '复制全文',
+            style: TextStyle(
+              fontSize: 12,
+              color: _copiedAll ? p.success : p.text,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        FilledButton.icon(
+          onPressed: _quoteToChat,
+          style: FilledButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            backgroundColor: p.accent,
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          ),
+          icon: const Icon(Icons.send_rounded, size: 14),
+          label: const Text('引用到对话', style: TextStyle(fontSize: 12)),
+        ),
+        const Spacer(),
+        Text(
+          '${_lines.length} 行${_truncated ? ' (已截断)' : ''}',
+          style: TextStyle(fontSize: 11, color: p.muted),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = VibeTheme.paletteOf(context);
@@ -441,9 +1021,7 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
                   Row(
                     children: [
                       Icon(
-                        isCode
-                            ? Icons.code_rounded
-                            : Icons.description_outlined,
+                        _headerIcon(ext, isCode),
                         size: 18,
                         color: p.accent,
                       ),
@@ -503,56 +1081,9 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
                       color: p.muted,
                     ),
                   ),
-                  if (!_loading && _error == null) ...[
+                  if (!_loading && _error == null && !_isBinaryFile) ...[
                     const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: _copyAll,
-                          style: OutlinedButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 6),
-                            side: BorderSide(color: p.border),
-                          ),
-                          icon: Icon(
-                            _copiedAll
-                                ? Icons.check_rounded
-                                : Icons.copy_rounded,
-                            size: 14,
-                            color: _copiedAll ? p.success : p.text,
-                          ),
-                          label: Text(
-                            _copiedAll ? '已复制' : '复制全文',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: _copiedAll ? p.success : p.text,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton.icon(
-                          onPressed: _quoteToChat,
-                          style: FilledButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            backgroundColor: p.accent,
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 11, vertical: 6),
-                          ),
-                          icon: const Icon(Icons.send_rounded, size: 14),
-                          label: const Text(
-                            '引用到对话',
-                            style: TextStyle(fontSize: 12),
-                          ),
-                        ),
-                        const Spacer(),
-                        Text(
-                          '${_lines.length} 行${_truncated ? ' (已截断)' : ''}',
-                          style: TextStyle(fontSize: 11, color: p.muted),
-                        ),
-                      ],
-                    ),
+                    _buildHeaderActions(p),
                   ],
                 ],
               ),
@@ -563,6 +1094,155 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
               child: _buildBody(p, ext, sLine, eLine),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildImageBody(VibePalette p) {
+    final bytes = _imageBytes!;
+    return Container(
+      color: p.codeBg,
+      width: double.infinity,
+      child: GestureDetector(
+        onDoubleTap: _toggleDoubleTapZoom,
+        child: InteractiveViewer(
+          transformationController: _zoomCtrl,
+          minScale: 0.5,
+          maxScale: 6.0,
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Image.memory(
+                bytes,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.broken_image_outlined, size: 36, color: p.muted),
+                    const SizedBox(height: 10),
+                    Text(
+                      '该图片格式暂无法内置解码渲染，请下载后用系统查看器打开',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12.5, color: p.muted),
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      onPressed: _downloading ? null : _downloadAndOpenFile,
+                      icon: const Icon(Icons.download_rounded, size: 16),
+                      label: const Text('下载并打开'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBinaryBody(VibePalette p, String ext) {
+    final canPlayInline = isMediaPlayableExt(ext) &&
+        !kIsWeb &&
+        (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: p.panel,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: p.border),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    color: p.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Icon(
+                    _headerIcon(ext, false),
+                    size: 28,
+                    color: p.accent,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  _fileName.isNotEmpty ? _fileName : '二进制文件',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
+                    color: p.text,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  isMediaPlayableExt(ext)
+                      ? '该文件为音视频媒体文件，不支持文本代码预览，你可以直接播放或下载后查看。'
+                      : '该文件为二进制/媒体文件，不支持文本代码预览，你可以直接下载并用系统应用打开。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: p.muted,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (canPlayInline)
+                      FilledButton.icon(
+                        onPressed: _openMediaPlayer,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: p.accent,
+                          foregroundColor: Colors.white,
+                        ),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                        label: const Text('在线播放'),
+                      ),
+                    FilledButton.icon(
+                      onPressed: _downloading ? null : _downloadAndOpenFile,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: canPlayInline ? p.panelAlt : p.accent,
+                        foregroundColor: canPlayInline ? p.text : Colors.white,
+                      ),
+                      icon: _downloading
+                          ? SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: canPlayInline ? p.accent : Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.download_rounded, size: 16),
+                      label: Text(_downloading ? '下载中...' : '下载并打开'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _quoteToChat,
+                      style: OutlinedButton.styleFrom(
+                        side: BorderSide(color: p.border),
+                      ),
+                      icon: const Icon(Icons.send_rounded, size: 15),
+                      label: const Text('引用到对话'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -582,7 +1262,7 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
             CircularProgressIndicator(strokeWidth: 2.2, color: p.accent),
             const SizedBox(height: 10),
             Text(
-              '正在读取远程文件...',
+              isImagePreviewExt(ext) ? '正在加载图片...' : '正在读取远程文件...',
               style: TextStyle(fontSize: 12.5, color: p.muted),
             ),
           ],
@@ -614,6 +1294,14 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
           ),
         ),
       );
+    }
+
+    if (_imageBytes != null) {
+      return _buildImageBody(p);
+    }
+
+    if (_isBinaryFile) {
+      return _buildBinaryBody(p, ext);
     }
 
     final gutterDigits = math.max(3, '${_lines.length}'.length);
