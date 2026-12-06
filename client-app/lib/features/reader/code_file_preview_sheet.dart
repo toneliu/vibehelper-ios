@@ -246,6 +246,394 @@ Future<void> openCodeFilePreviewSheet(
   );
 }
 
+final Expando<Map<String, dynamic>> _dirBrowserStateExpando =
+    Expando<Map<String, dynamic>>('_dirBrowserState');
+
+bool _isDirPreview(_CodeFilePreviewSheetState state) =>
+    _dirBrowserStateExpando[state]?['is_dir'] == true;
+
+List<Map<String, dynamic>> _parseDirEntries(dynamic raw) {
+  if (raw is! List) return const <Map<String, dynamic>>[];
+  final out = <Map<String, dynamic>>[];
+  for (final item in raw) {
+    if (item is Map<String, dynamic>) {
+      out.add(item);
+    } else if (item is Map) {
+      out.add(Map<String, dynamic>.from(item));
+    }
+  }
+  return out;
+}
+
+IconData _dirEntryIcon(Map<String, dynamic> entry) {
+  if (entry['is_dir'] == true) return Icons.folder_rounded;
+  final kind = (entry['kind'] as String?) ?? '';
+  if (kind == 'image') return Icons.image_rounded;
+  if (kind == 'video') return Icons.play_circle_fill_rounded;
+  if (kind == 'audio') return Icons.audiotrack_rounded;
+  final ext = _CodeFilePreviewSheetState._extensionOf(
+    (entry['name'] as String?) ?? '',
+  );
+  if (ext == 'pdf') return Icons.picture_as_pdf_rounded;
+  if (const {'zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'bz2', 'xz'}
+      .contains(ext)) {
+    return Icons.folder_zip_rounded;
+  }
+  if (isCodeHighlightExt(ext)) return Icons.code_rounded;
+  return Icons.description_outlined;
+}
+
+Color _dirEntryColor(VibePalette p, Map<String, dynamic> entry) {
+  if (entry['is_dir'] == true) return p.warning;
+  final kind = (entry['kind'] as String?) ?? '';
+  if (kind == 'image') return p.success;
+  if (kind == 'video' || kind == 'audio') return p.accent;
+  final ext = _CodeFilePreviewSheetState._extensionOf(
+    (entry['name'] as String?) ?? '',
+  );
+  if (ext == 'pdf') return p.danger;
+  if (isCodeHighlightExt(ext)) return p.accent;
+  return p.muted;
+}
+
+String _dirEntrySubtitle(Map<String, dynamic> entry) {
+  if (entry['is_dir'] == true) return '文件夹';
+  final kind = (entry['kind'] as String?) ?? '';
+  final kindLabel = switch (kind) {
+    'image' => '图片',
+    'video' => '视频',
+    'audio' => '音频',
+    _ => '文件',
+  };
+  final rawSize = entry['size_bytes'];
+  final sizeBytes = rawSize is num ? rawSize.toInt() : 0;
+  final sizeLabel = formatFileSize(sizeBytes);
+  return sizeLabel.isNotEmpty ? '$kindLabel · $sizeLabel' : kindLabel;
+}
+
+Future<void> _fetchDirectoryListing(
+  _CodeFilePreviewSheetState state,
+  String dirPath, {
+  required bool pushHistory,
+  required void Function(VoidCallback) applyState,
+}) async {
+  final base = state.widget.hostHttpBase.trim().replaceFirst(RegExp(r'/+$'), '');
+  final token = state.widget.hostToken.trim();
+  if (base.isEmpty || dirPath.trim().isEmpty) return;
+
+  final prevState = _dirBrowserStateExpando[state] ?? <String, dynamic>{};
+  final prevCwd = (prevState['cwd'] as String?) ?? '';
+  final nextStack = List<String>.from(
+    (prevState['stack'] as List<String>?) ?? const <String>[],
+  );
+  if (pushHistory && prevCwd.isNotEmpty && prevCwd != dirPath) {
+    nextStack.add(prevCwd);
+  }
+
+  applyState(() {
+    state._loading = true;
+    state._error = null;
+  });
+
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: state.widget.tlsCertSha256,
+    connectionTimeout: const Duration(seconds: 6),
+  );
+  try {
+    final query = <String, String>{
+      'path': dirPath,
+      if (token.isNotEmpty) 'token': token,
+    };
+    final uri = Uri.parse('$base/api/files/list').replace(queryParameters: query);
+    final req = await client.getUrl(uri);
+    applyAuthHeaders(req, token);
+    final resp = await req.close().timeout(const Duration(seconds: 10));
+    final bodyStr = await utf8.decoder
+        .bind(resp)
+        .join()
+        .timeout(const Duration(seconds: 10));
+    if (!state.mounted) return;
+
+    final decoded = jsonDecode(bodyStr);
+    final map = decoded is Map<String, dynamic>
+        ? decoded
+        : (decoded is Map
+            ? Map<String, dynamic>.from(decoded)
+            : <String, dynamic>{});
+
+    if (resp.statusCode == 200 && map['ok'] == true) {
+      final rawData = map['data'];
+      final data = rawData is Map<String, dynamic>
+          ? rawData
+          : (rawData is Map
+              ? Map<String, dynamic>.from(rawData)
+              : <String, dynamic>{});
+      final cwd = (data['cwd'] as String?)?.trim() ?? dirPath;
+      final parent = (data['parent'] as String?)?.trim() ?? '';
+      final entries = _parseDirEntries(data['entries']);
+      final truncated = (data['truncated'] as bool?) ?? false;
+      _dirBrowserStateExpando[state] = <String, dynamic>{
+        'is_dir': true,
+        'cwd': cwd,
+        'parent': parent,
+        'entries': entries,
+        'truncated': truncated,
+        'stack': nextStack,
+      };
+      applyState(() {
+        state._loading = false;
+        state._error = null;
+        state._isBinaryFile = false;
+        state._imageBytes = null;
+        state._resolvedPath = cwd;
+        state._fileName = _CodeFilePreviewSheetState._basename(cwd);
+      });
+      if (state._vScrollCtrl.hasClients) {
+        state._vScrollCtrl.jumpTo(0);
+      }
+    } else {
+      final msg = (map['message'] as String?)?.trim();
+      applyState(() {
+        state._loading = false;
+        state._error = (msg != null && msg.isNotEmpty)
+            ? msg
+            : '读取目录失败 (HTTP ${resp.statusCode})';
+      });
+    }
+  } on TimeoutException {
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = '读取目录超时，请检查主机连接';
+    });
+  } on SocketException catch (e) {
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = '无法连接到主机: ${e.message}';
+    });
+  } catch (e) {
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = '加载目录失败: $e';
+    });
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Widget _buildDirHeaderActions(
+  BuildContext context,
+  _CodeFilePreviewSheetState state,
+  VibePalette p,
+  void Function(VoidCallback) applyState,
+) {
+  final dirState = _dirBrowserStateExpando[state] ?? const <String, dynamic>{};
+  final cwd = (dirState['cwd'] as String?) ?? state._resolvedPath;
+  final parent = (dirState['parent'] as String?) ?? '';
+  final stack = (dirState['stack'] as List<String>?) ?? const <String>[];
+  final entries = _parseDirEntries(dirState['entries']);
+  final truncated = (dirState['truncated'] as bool?) ?? false;
+  final canGoBack = stack.isNotEmpty || parent.isNotEmpty;
+
+  return Row(
+    children: [
+      Expanded(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              if (canGoBack) ...[
+                OutlinedButton.icon(
+                  onPressed: () {
+                    if (stack.isNotEmpty) {
+                      final prev = stack.removeLast();
+                      _dirBrowserStateExpando[state] = <String, dynamic>{
+                        ...dirState,
+                        'stack': List<String>.from(stack),
+                      };
+                      unawaited(_fetchDirectoryListing(
+                        state,
+                        prev,
+                        pushHistory: false,
+                        applyState: applyState,
+                      ));
+                    } else if (parent.isNotEmpty) {
+                      unawaited(_fetchDirectoryListing(
+                        state,
+                        parent,
+                        pushHistory: false,
+                        applyState: applyState,
+                      ));
+                    }
+                  },
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    side: BorderSide(color: p.border),
+                  ),
+                  icon: Icon(Icons.arrow_back_rounded, size: 14, color: p.text),
+                  label: Text(
+                    stack.isNotEmpty ? '返回上一级' : '上级目录',
+                    style: TextStyle(fontSize: 12, color: p.text),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              OutlinedButton.icon(
+                onPressed: () => unawaited(_fetchDirectoryListing(
+                  state,
+                  cwd,
+                  pushHistory: false,
+                  applyState: applyState,
+                )),
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  side: BorderSide(color: p.border),
+                ),
+                icon: Icon(Icons.refresh_rounded, size: 14, color: p.text),
+                label: Text('刷新', style: TextStyle(fontSize: 12, color: p.text)),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: state._quoteToChat,
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  backgroundColor: p.accent,
+                  foregroundColor: Colors.white,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                ),
+                icon: const Icon(Icons.send_rounded, size: 14),
+                label: const Text('引用路径', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      Text(
+        '${entries.length} 项${truncated ? '+' : ''}',
+        style: TextStyle(fontSize: 11, color: p.muted),
+      ),
+    ],
+  );
+}
+
+Widget _buildDirBody(
+  BuildContext context,
+  _CodeFilePreviewSheetState state,
+  VibePalette p,
+  void Function(VoidCallback) applyState,
+) {
+  final dirState = _dirBrowserStateExpando[state] ?? const <String, dynamic>{};
+  final cwd = (dirState['cwd'] as String?) ?? state._resolvedPath;
+  final entries = _parseDirEntries(dirState['entries']);
+
+  if (entries.isEmpty) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.folder_off_outlined, size: 34, color: p.muted),
+          const SizedBox(height: 8),
+          Text('该目录为空', style: TextStyle(fontSize: 13, color: p.muted)),
+        ],
+      ),
+    );
+  }
+
+  return ListView.separated(
+    controller: state._vScrollCtrl,
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+    itemCount: entries.length,
+    separatorBuilder: (_, __) => const SizedBox(height: 6),
+    itemBuilder: (ctx, idx) {
+      final entry = entries[idx];
+      final name = (entry['name'] as String?) ?? '';
+      final entryPath = (entry['path'] as String?) ?? '';
+      final isDir = entry['is_dir'] == true;
+      final iconColor = _dirEntryColor(p, entry);
+      return Material(
+        color: p.panel,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () {
+            if (entryPath.isEmpty) return;
+            if (isDir) {
+              unawaited(_fetchDirectoryListing(
+                state,
+                entryPath,
+                pushHistory: true,
+                applyState: applyState,
+              ));
+            } else {
+              unawaited(openCodeFilePreviewSheet(
+                context,
+                hostHttpBase: state.widget.hostHttpBase,
+                hostToken: state.widget.hostToken,
+                tlsCertSha256: state.widget.tlsCertSha256,
+                rawPath: entryPath,
+                baseDir: cwd,
+                onQuoteToChat: state.widget.onQuoteToChat,
+              ));
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.border),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: iconColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                  child: Icon(_dirEntryIcon(entry), size: 19, color: iconColor),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: isDir ? FontWeight.w700 : FontWeight.w600,
+                          color: p.text,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _dirEntrySubtitle(entry),
+                        style: TextStyle(fontSize: 11, color: p.muted),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 18, color: p.muted),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
 class _CodeFilePreviewSheet extends StatefulWidget {
   const _CodeFilePreviewSheet({
     required this.hostHttpBase,
@@ -395,6 +783,19 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
       return;
     }
 
+    final existingDirCwd = _dirBrowserStateExpando[this]?['cwd'] as String?;
+    if (existingDirCwd != null && existingDirCwd.trim().isNotEmpty) {
+      await _fetchDirectoryListing(
+        this,
+        existingDirCwd,
+        pushHistory: false,
+        applyState: (fn) {
+          if (mounted) setState(fn);
+        },
+      );
+      return;
+    }
+
     final ext = _extensionOf(widget.filePath);
     if (isImagePreviewExt(ext)) {
       await _fetchImagePreview(base);
@@ -451,6 +852,28 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
             : (rawData is Map
                 ? Map<String, dynamic>.from(rawData)
                 : <String, dynamic>{});
+        if (data['is_dir'] == true) {
+          final cwd = ((data['path'] as String?) ?? widget.filePath).trim();
+          final parent = ((data['parent'] as String?) ?? '').trim();
+          final entries = _parseDirEntries(data['entries']);
+          final truncated = (data['truncated'] as bool?) ?? false;
+          final name = (data['name'] as String?)?.trim() ?? '';
+          _dirBrowserStateExpando[this] = <String, dynamic>{
+            'is_dir': true,
+            'cwd': cwd,
+            'parent': parent,
+            'entries': entries,
+            'truncated': truncated,
+            'stack': <String>[],
+          };
+          setState(() {
+            _loading = false;
+            _error = null;
+            _resolvedPath = cwd;
+            _fileName = name.isNotEmpty ? name : _basename(cwd);
+          });
+          return;
+        }
         final text = (data['text'] as String?) ?? '';
         final normalized = text.replaceAll('\r\n', '\n');
         final lines = normalized.split('\n');
@@ -868,6 +1291,7 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
   }
 
   IconData _headerIcon(String ext, bool isCode) {
+    if (_isDirPreview(this)) return Icons.folder_open_rounded;
     if (isImagePreviewExt(ext) || _imageBytes != null) {
       return Icons.image_rounded;
     }
@@ -885,6 +1309,16 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
   }
 
   Widget _buildHeaderActions(VibePalette p) {
+    if (_isDirPreview(this)) {
+      return _buildDirHeaderActions(
+        context,
+        this,
+        p,
+        (fn) {
+          if (mounted) setState(fn);
+        },
+      );
+    }
     if (_imageBytes != null) {
       final sizeLabel = formatFileSize(_imageBytes!.length);
       return Row(
@@ -1302,6 +1736,17 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
 
     if (_isBinaryFile) {
       return _buildBinaryBody(p, ext);
+    }
+
+    if (_isDirPreview(this)) {
+      return _buildDirBody(
+        context,
+        this,
+        p,
+        (fn) {
+          if (mounted) setState(fn);
+        },
+      );
     }
 
     final gutterDigits = math.max(3, '${_lines.length}'.length);

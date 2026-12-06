@@ -929,4 +929,208 @@ void main() {
       );
     }
   });
+
+  group('Directory preview inside CodeFilePreviewSheet', () {
+    testWidgets(
+      'openCodeFilePreviewSheet browses directory, drills into subfolder, and previews child file',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+        final pngBytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=',
+        );
+        HttpServer? server;
+        final listedPaths = <String>[];
+
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            final path = req.uri.path;
+            final qPath = req.uri.queryParameters['path'] ?? '';
+            if (path == '/api/files/preview' && qPath == '/tmp/pack') {
+              req.response
+                ..statusCode = 200
+                ..headers.contentType = ContentType.json
+                ..write(jsonEncode({
+                  'ok': true,
+                  'data': {
+                    'is_dir': true,
+                    'path': '/tmp/pack',
+                    'name': 'pack',
+                    'parent': '/tmp',
+                    'entries': [
+                      {
+                        'name': 'sub',
+                        'path': '/tmp/pack/sub',
+                        'is_dir': true,
+                        'kind': 'dir',
+                        'size_bytes': 0,
+                      },
+                      {
+                        'name': 'README.md',
+                        'path': '/tmp/pack/README.md',
+                        'is_dir': false,
+                        'kind': 'file',
+                        'size_bytes': 42,
+                      },
+                    ],
+                    'truncated': false,
+                  },
+                }));
+            } else if (path == '/api/files/list') {
+              listedPaths.add(qPath);
+              if (qPath == '/tmp/pack/sub') {
+                req.response
+                  ..statusCode = 200
+                  ..headers.contentType = ContentType.json
+                  ..write(jsonEncode({
+                    'ok': true,
+                    'data': {
+                      'cwd': '/tmp/pack/sub',
+                      'parent': '/tmp/pack',
+                      'entries': [
+                        {
+                          'name': 'shot.png',
+                          'path': '/tmp/pack/sub/shot.png',
+                          'is_dir': false,
+                          'kind': 'image',
+                          'size_bytes': pngBytes.length,
+                        },
+                      ],
+                      'truncated': false,
+                    },
+                  }));
+              } else {
+                req.response
+                  ..statusCode = 200
+                  ..headers.contentType = ContentType.json
+                  ..write(jsonEncode({
+                    'ok': true,
+                    'data': {
+                      'cwd': '/tmp/pack',
+                      'parent': '/tmp',
+                      'entries': [
+                        {
+                          'name': 'sub',
+                          'path': '/tmp/pack/sub',
+                          'is_dir': true,
+                          'kind': 'dir',
+                          'size_bytes': 0,
+                        },
+                        {
+                          'name': 'README.md',
+                          'path': '/tmp/pack/README.md',
+                          'is_dir': false,
+                          'kind': 'file',
+                          'size_bytes': 42,
+                        },
+                      ],
+                      'truncated': false,
+                    },
+                  }));
+              }
+            } else if (path == '/api/media' &&
+                qPath == '/tmp/pack/sub/shot.png') {
+              req.response.statusCode = 200;
+              req.response.headers.contentType = ContentType('image', 'png');
+              req.response.add(pngBytes);
+            } else {
+              req.response.statusCode = 404;
+            }
+            await req.response.close();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await server?.close(force: true);
+          });
+        });
+
+        final hostBase = 'http://127.0.0.1:${server!.port}';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () {
+                    unawaited(
+                      openCodeFilePreviewSheet(
+                        ctx,
+                        hostHttpBase: hostBase,
+                        hostToken: 'tok',
+                        rawPath: '/tmp/pack',
+                      ),
+                    );
+                  },
+                  child: const Text('OpenDir'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('OpenDir'));
+        await tester.pump();
+        for (int i = 0; i < 60 && find.text('README.md').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+
+        expect(find.text('sub'), findsOneWidget);
+        expect(find.text('README.md'), findsOneWidget);
+        expect(find.textContaining('文件不存在'), findsNothing);
+
+        // Tap subfolder `sub` -> loads `/tmp/pack/sub`
+        await tester.tap(find.text('sub'));
+        await tester.pump();
+        for (int i = 0; i < 60 && find.text('shot.png').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+
+        expect(listedPaths, contains('/tmp/pack/sub'));
+        expect(find.text('shot.png'), findsOneWidget);
+        expect(find.text('返回上一级'), findsOneWidget);
+
+        // Tap image inside subfolder -> opens PNG preview InteractiveViewer
+        await tester.tap(find.text('shot.png'));
+        await tester.pump();
+        for (int i = 0;
+            i < 60 && find.byType(InteractiveViewer).evaluate().isEmpty;
+            i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+        expect(find.byType(InteractiveViewer), findsOneWidget);
+
+        // Close child preview sheet -> returns to subfolder
+        await tester.tap(find.byIcon(Icons.close_rounded).last);
+        await tester.pumpAndSettle();
+        expect(find.text('shot.png'), findsOneWidget);
+
+        // Tap `返回上一级` -> navigates back to `/tmp/pack`
+        await tester.tap(find.text('返回上一级'));
+        await tester.pump();
+        for (int i = 0; i < 60 && find.text('README.md').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('README.md'), findsOneWidget);
+      },
+    );
+  });
 }
