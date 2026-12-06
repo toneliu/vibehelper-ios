@@ -663,16 +663,13 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
 }
 
 IconData _deviceIcon(AuthorizedDeviceItem d) {
-  final modelLower = d.model.toLowerCase();
   return switch (d.platform.toLowerCase()) {
-    'ios' => modelLower.contains('ipad')
-        ? Icons.tablet_mac_rounded
-        : Icons.phone_iphone_rounded,
-    'android' => Icons.android_rounded,
+    'ios' => Icons.phone_iphone_rounded,
+    'android' => Icons.smartphone_rounded,
     'windows' => Icons.desktop_windows_rounded,
-    'macos' => Icons.laptop_mac_rounded,
-    'linux' => Icons.computer_rounded,
-    _ => Icons.devices_other_rounded,
+    'macos' => Icons.screenshot_monitor_rounded,
+    'linux' => Icons.terminal_rounded,
+    _ => Icons.hub_rounded,
   };
 }
 
@@ -940,7 +937,7 @@ Widget _buildAuthorizedDeviceCard(
         Row(
           children: [
             Icon(
-              d.online ? Icons.wifi_tethering_rounded : Icons.schedule_rounded,
+              d.online ? Icons.check_circle_rounded : Icons.sync_rounded,
               size: 13.5,
               color: onlineColor,
             ),

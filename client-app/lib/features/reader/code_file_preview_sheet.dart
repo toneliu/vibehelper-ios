@@ -869,10 +869,10 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
 
   IconData _headerIcon(String ext, bool isCode) {
     if (isImagePreviewExt(ext) || _imageBytes != null) {
-      return Icons.image_outlined;
+      return Icons.image_rounded;
     }
-    if (isMediaPlayableExt(ext)) return Icons.play_circle_outline_rounded;
-    if (_isBinaryFile) return Icons.inventory_2_outlined;
+    if (isMediaPlayableExt(ext)) return Icons.play_circle_fill_rounded;
+    if (_isBinaryFile) return Icons.folder_zip_rounded;
     return isCode ? Icons.code_rounded : Icons.description_outlined;
   }
 

@@ -753,9 +753,58 @@ class _MediaPlayerPageState extends State<MediaPlayerPage> {
               child: _error != null
                   ? Padding(
                       padding: const EdgeInsets.all(24),
-                      child: Text(_error!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Colors.white70)),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.error_outline_rounded,
+                            color: Colors.white70,
+                            size: 42,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            _error!,
+                            maxLines: 6,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white70),
+                          ),
+                          const SizedBox(height: 16),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 10,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              FilledButton.icon(
+                                onPressed: () {
+                                  Navigator.of(context).pushReplacement(
+                                    MaterialPageRoute<void>(
+                                      builder: (_) => MediaPlayerPage(
+                                        url: widget.url,
+                                        title: widget.title,
+                                        isAudio: widget.isAudio,
+                                        onDownload: widget.onDownload,
+                                      ),
+                                    ),
+                                  );
+                                },
+                                icon: const Icon(Icons.refresh_rounded, size: 18),
+                                label: const Text('重试播放'),
+                              ),
+                              if (widget.onDownload != null)
+                                OutlinedButton.icon(
+                                  onPressed: () => widget.onDownload!(context),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.white,
+                                    side: const BorderSide(color: Colors.white38),
+                                  ),
+                                  icon: const Icon(Icons.download_rounded, size: 18),
+                                  label: const Text('下载并打开'),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
                     )
                   : !ready
                       ? const CircularProgressIndicator(color: Colors.white)
