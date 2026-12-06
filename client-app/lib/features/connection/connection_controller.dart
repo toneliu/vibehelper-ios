@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/app_settings.dart';
+import '../../core/device_traits.dart';
 import '../../core/pinned_http_client.dart';
 import '../../core/vibe_socket_client.dart';
 import '../../protocol/messages.dart';
@@ -314,6 +315,19 @@ class AuthorizedDeviceItem {
     this.lastUsedAt = '',
     this.lastIp = '',
     this.revoked = false,
+    this.online = false,
+    this.wsConnections = 0,
+    this.networkScope = '',
+    this.model = '',
+    this.osVersion = '',
+    this.screen = '',
+    this.hostname = '',
+    this.locale = '',
+    this.appVersion = '',
+    this.installId = '',
+    this.authMethod = '',
+    this.tokenHint = '',
+    this.nameCustomized = false,
   });
 
   final String id;
@@ -323,6 +337,19 @@ class AuthorizedDeviceItem {
   final String lastUsedAt;
   final String lastIp;
   final bool revoked;
+  final bool online;
+  final int wsConnections;
+  final String networkScope;
+  final String model;
+  final String osVersion;
+  final String screen;
+  final String hostname;
+  final String locale;
+  final String appVersion;
+  final String installId;
+  final String authMethod;
+  final String tokenHint;
+  final bool nameCustomized;
 
   factory AuthorizedDeviceItem.fromJson(Map<String, dynamic> json) =>
       AuthorizedDeviceItem(
@@ -333,6 +360,19 @@ class AuthorizedDeviceItem {
         lastUsedAt: (json['last_used_at'] as String?) ?? '',
         lastIp: (json['last_ip'] as String?) ?? '',
         revoked: (json['revoked'] as bool?) ?? false,
+        online: (json['online'] as bool?) ?? false,
+        wsConnections: (json['ws_connections'] as num?)?.toInt() ?? 0,
+        networkScope: (json['network_scope'] as String?) ?? '',
+        model: (json['model'] as String?) ?? '',
+        osVersion: (json['os_version'] as String?) ?? '',
+        screen: (json['screen'] as String?) ?? '',
+        hostname: (json['hostname'] as String?) ?? '',
+        locale: (json['locale'] as String?) ?? '',
+        appVersion: (json['app_version'] as String?) ?? '',
+        installId: (json['install_id'] as String?) ?? '',
+        authMethod: (json['auth_method'] as String?) ?? '',
+        tokenHint: (json['token_hint'] as String?) ?? '',
+        nameCustomized: (json['name_customized'] as bool?) ?? false,
       );
 }
 
@@ -352,6 +392,7 @@ class HostSecurityStatus {
     this.activePairExpiresInS = 0,
     this.devices = const [],
     this.error,
+    this.currentDeviceId = '',
   });
 
   final bool authRequired;
@@ -368,6 +409,7 @@ class HostSecurityStatus {
   final int activePairExpiresInS;
   final List<AuthorizedDeviceItem> devices;
   final String? error;
+  final String currentDeviceId;
 
   factory HostSecurityStatus.fromJson(Map<String, dynamic> json) {
     final rawDevs = (json['devices'] as List<dynamic>?) ?? const [];
@@ -391,6 +433,7 @@ class HostSecurityStatus {
           .whereType<Map<String, dynamic>>()
           .map(AuthorizedDeviceItem.fromJson)
           .toList(),
+      currentDeviceId: (json['current_device_id'] as String?) ?? '',
     );
   }
 }
@@ -1466,6 +1509,7 @@ class HostActionController {
     String method,
     String path, {
     Map<String, String>? extraQuery,
+    Map<String, String>? extraHeaders,
     Map<String, dynamic>? body,
     Duration timeout = const Duration(seconds: 10),
   }) async {
@@ -1491,6 +1535,11 @@ class HostActionController {
           req = await httpClient.openUrl(method, uri);
       }
       applyAuthHeaders(req, settings.token);
+      if (extraHeaders != null) {
+        extraHeaders.forEach((k, v) {
+          if (v.isNotEmpty) req.headers.set(k, v);
+        });
+      }
       if (body != null) {
         req.headers.contentType = ContentType.json;
         req.write(jsonEncode(body));
@@ -1619,13 +1668,20 @@ class HostActionController {
       final plat = Platform.isIOS
           ? 'ios'
           : (Platform.isAndroid ? 'android' : Platform.operatingSystem);
+      ClientDeviceTraits traits = const ClientDeviceTraits();
+      try {
+        traits = await DeviceTraitsCollector.collect();
+      } catch (_) {}
+      final effectiveName = traits.suggestedDeviceName(deviceName);
+      final traitsMap = traits.toJson();
       final req = await httpClient.postUrl(uri);
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({
         if (code.trim().isNotEmpty) 'code': code.trim(),
         if (password.isNotEmpty) 'password': password,
-        'device_name': deviceName.trim().isEmpty ? 'Mobile Device' : deviceName.trim(),
+        'device_name': effectiveName,
         'platform': plat,
+        if (traitsMap.isNotEmpty) 'device_meta': traitsMap,
       }));
       final resp = await req.close().timeout(const Duration(seconds: 10));
       final raw = await resp.transform(utf8.decoder).join();
@@ -1671,7 +1727,18 @@ class HostActionController {
   }
 
   Future<HostSecurityStatus> fetchHostSecurity() async {
-    final (ok, msg, decoded) = await _accountHttpJson('GET', '/api/host/security');
+    Map<String, String>? extraHeaders;
+    try {
+      final traits = await DeviceTraitsCollector.collect();
+      if (traits.toJson().isNotEmpty) {
+        extraHeaders = {'X-VH-Device-Meta': traits.toBase64Header()};
+      }
+    } catch (_) {}
+    final (ok, msg, decoded) = await _accountHttpJson(
+      'GET',
+      '/api/host/security',
+      extraHeaders: extraHeaders,
+    );
     if (!ok || decoded == null) {
       return HostSecurityStatus(error: msg.isNotEmpty ? msg : '加载安全状态失败');
     }
@@ -1744,6 +1811,19 @@ class HostActionController {
       'POST',
       '/api/host/security/devices/$safeId/revoke',
       body: const <String, dynamic>{},
+    );
+    return (ok, msg);
+  }
+
+  Future<(bool ok, String message)> renameDevice(
+    String deviceId,
+    String newName,
+  ) async {
+    final safeId = Uri.encodeComponent(deviceId);
+    final (ok, msg, _) = await _accountHttpJson(
+      'PATCH',
+      '/api/host/security/devices/$safeId',
+      body: {'name': newName.trim()},
     );
     return (ok, msg);
   }

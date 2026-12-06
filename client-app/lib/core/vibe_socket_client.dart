@@ -7,6 +7,7 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../protocol/messages.dart';
+import 'device_traits.dart';
 import 'host_alert_notifier.dart';
 import 'pinned_http_client.dart';
 
@@ -218,13 +219,20 @@ class VibeSocketClient {
 
       _emitState(_snapshot.copyWith(phase: ConnectionPhase.authenticating));
       final detectedPlatform = _detectPlatform();
+      ClientDeviceTraits traits = const ClientDeviceTraits();
+      try {
+        traits = await DeviceTraitsCollector.collect();
+      } catch (_) {}
+      final effectiveClientName = traits.suggestedDeviceName(_clientName);
+      final traitsMap = traits.toJson();
       var authResp = await sendAndWait(
         AuthMessage(
           requestId: nextRequestId(),
           timestamp: DateTime.now().millisecondsSinceEpoch,
           token: _token,
-          clientName: _clientName,
+          clientName: effectiveClientName,
           platform: detectedPlatform,
+          deviceMeta: traitsMap.isEmpty ? null : traitsMap,
         ),
         timeout: const Duration(seconds: 6),
       );
@@ -239,7 +247,7 @@ class VibeSocketClient {
             requestId: nextRequestId(),
             timestamp: DateTime.now().millisecondsSinceEpoch,
             token: _token,
-            clientName: _clientName,
+            clientName: effectiveClientName,
             platform: 'unknown',
           ),
           timeout: const Duration(seconds: 6),

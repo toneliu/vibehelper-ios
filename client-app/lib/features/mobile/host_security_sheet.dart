@@ -8,6 +8,50 @@ import '../../core/app_settings.dart';
 import '../../core/theme.dart';
 import '../connection/connection_controller.dart';
 
+/// Formats an ISO-8601 UTC timestamp into a human-friendly local + relative string.
+String formatDeviceTime(
+  String isoUtc, {
+  bool includeRelative = true,
+  DateTime? now,
+}) {
+  final raw = isoUtc.trim();
+  if (raw.isEmpty) return '未知';
+  final parsed = DateTime.tryParse(raw)?.toLocal();
+  if (parsed == null) return raw;
+  final refNow = (now ?? DateTime.now()).toLocal();
+
+  String two(int v) => v.toString().padLeft(2, '0');
+  final todayStart = DateTime(refNow.year, refNow.month, refNow.day);
+  final targetDay = DateTime(parsed.year, parsed.month, parsed.day);
+  final dayDiff = todayStart.difference(targetDay).inDays;
+
+  final hm = '${two(parsed.hour)}:${two(parsed.minute)}';
+  final exact = switch (dayDiff) {
+    0 => '今天 $hm',
+    1 => '昨天 $hm',
+    _ => parsed.year == refNow.year
+        ? '${two(parsed.month)}-${two(parsed.day)} $hm'
+        : '${parsed.year}-${two(parsed.month)}-${two(parsed.day)} $hm',
+  };
+
+  if (!includeRelative) return exact;
+
+  final diff = refNow.difference(parsed);
+  if (diff.isNegative || diff.inSeconds < 45) {
+    return '刚刚 ($exact)';
+  }
+  if (diff.inMinutes < 60) {
+    return '${diff.inMinutes} 分钟前 ($exact)';
+  }
+  if (diff.inHours < 24) {
+    return '${diff.inHours} 小时前 ($exact)';
+  }
+  if (diff.inDays < 30) {
+    return '${diff.inDays} 天前 ($exact)';
+  }
+  return exact;
+}
+
 /// Host Security & Device Pairing management page:
 /// - Generate 1-time 6-digit pairing codes for additional devices
 /// - Set / update / clear custom master password & toggle mandatory auth
@@ -179,7 +223,52 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
     await _load();
   }
 
-  Future<void> _revokeDevice(AuthorizedDeviceItem dev) async {
+  Future<void> _renameDevice(AuthorizedDeviceItem dev) async {
+    final p = VibeTheme.paletteOf(context);
+    final ctrl = TextEditingController(text: dev.name);
+    final nextName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.panel,
+        title: Text('修改设备备注名称', style: TextStyle(color: p.text)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 64,
+          decoration: const InputDecoration(
+            labelText: '设备名称',
+            hintText: '例如：主力 iPhone 16 Pro / 办公室 iPad',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (nextName == null || nextName.isEmpty || nextName == dev.name || !mounted) {
+      return;
+    }
+    setState(() => _busy = true);
+    final (ok, msg) =
+        await ref.read(hostActionProvider).renameDevice(dev.id, nextName);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    _snack(msg, isError: !ok);
+    if (ok) await _load();
+  }
+
+  Future<void> _revokeDevice(
+    AuthorizedDeviceItem dev, {
+    bool isCurrent = false,
+  }) async {
     final p = VibeTheme.paletteOf(context);
     final confirm = await showDialog<bool>(
       context: context,
@@ -187,8 +276,10 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
         backgroundColor: p.panel,
         title: Text('吊销设备权限', style: TextStyle(color: p.text)),
         content: Text(
-          '确定要吊销「${dev.name}」的访问权限吗？该设备将立即失去控制权限，需重新配对才能连接。',
-          style: TextStyle(color: p.muted),
+          isCurrent
+              ? '⚠️ 这是你当前正在使用的本机设备！「${dev.name}」吊销后本机将立即断开连接，需要重新配对才能恢复控制。确定继续吗？'
+              : '确定要吊销「${dev.name}」的访问权限吗？该设备将立即失去控制权限，需重新配对才能连接。',
+          style: TextStyle(color: isCurrent ? p.danger : p.muted),
         ),
         actions: [
           TextButton(
@@ -250,7 +341,10 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
                     ),
                   ),
                 )
-              : ListView(
+              : RefreshIndicator(
+                  onRefresh: _load,
+                  child: ListView(
+                  physics: const AlwaysScrollableScrollPhysics(),
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
                   children: [
                     // 1. Summary badges
@@ -522,78 +616,282 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
                     const SizedBox(height: 12),
 
                     // 5. Authorized Devices
-                    _sectionCard(
-                      p,
-                      title: '已授权设备 (${st.devices.length})',
-                      subtitle: '支持 1 键吊销遗失或不再使用的设备凭证，立即失效',
-                      child: st.devices.isEmpty
-                          ? Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 10),
-                              child: Text('暂无已配对设备',
-                                  style:
-                                      TextStyle(fontSize: 12.5, color: p.muted)),
-                            )
-                          : Column(
-                              children: [
-                                for (final d in st.devices)
-                                  Container(
-                                    margin: const EdgeInsets.only(top: 8),
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 11, vertical: 9),
-                                    decoration: BoxDecoration(
-                                      color: p.panelAlt,
-                                      borderRadius: BorderRadius.circular(11),
-                                      border: Border.all(color: p.border),
-                                    ),
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          d.platform == 'ios'
-                                              ? Icons.phone_iphone_rounded
-                                              : Icons.smartphone_rounded,
-                                          size: 20,
-                                          color: p.accent,
-                                        ),
-                                        const SizedBox(width: 9),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                d.name,
-                                                style: TextStyle(
-                                                  fontSize: 13.5,
-                                                  fontWeight: FontWeight.w700,
-                                                  color: p.text,
-                                                ),
-                                              ),
-                                              Text(
-                                                '${d.platform} · ${d.lastIp.isNotEmpty ? d.lastIp : '-'}',
-                                                style: TextStyle(
-                                                    fontSize: 11,
-                                                    color: p.muted),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                        TextButton(
-                                          onPressed: _busy
-                                              ? null
-                                              : () => _revokeDevice(d),
-                                          child: Text('吊销',
-                                              style: TextStyle(
-                                                  color: p.danger,
-                                                  fontWeight: FontWeight.w700)),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                              ],
-                            ),
+                    _buildDevicesSection(p, st, activeHost.deviceId),
+                  ],
+                ))),
+    );
+  }
+
+  IconData _deviceIcon(AuthorizedDeviceItem d) {
+    final modelLower = d.model.toLowerCase();
+    return switch (d.platform.toLowerCase()) {
+      'ios' => modelLower.contains('ipad')
+          ? Icons.tablet_mac_rounded
+          : Icons.phone_iphone_rounded,
+      'android' => Icons.android_rounded,
+      'windows' => Icons.desktop_windows_rounded,
+      'macos' => Icons.laptop_mac_rounded,
+      'linux' => Icons.computer_rounded,
+      _ => Icons.devices_other_rounded,
+    };
+  }
+
+  String _platformLabel(String platform) => switch (platform.toLowerCase()) {
+        'ios' => 'iOS / iPadOS',
+        'android' => 'Android',
+        'windows' => 'Windows',
+        'macos' => 'macOS',
+        'linux' => 'Linux',
+        'web' => 'Web',
+        final p when p.isNotEmpty && p != 'unknown' => p,
+        _ => '未知系统',
+      };
+
+  String _networkScopeLabel(String scope) => switch (scope) {
+        'lan' => '局域网',
+        'tailscale' => 'Tailscale',
+        'public' => '公网',
+        'loopback' => '本机回环',
+        _ => '',
+      };
+
+  String _authMethodLabel(String method) => switch (method) {
+        'pairing_code' => '6位码配对',
+        'master_password' => '主密码配对',
+        _ => '',
+      };
+
+  Widget _buildDevicesSection(
+    VibePalette p,
+    HostSecurityStatus st,
+    String activeProfileDeviceId,
+  ) {
+    final onlineCount = st.devices.where((d) => d.online).length;
+    return _sectionCard(
+      p,
+      title: '已授权设备 (${st.devices.length} 台 · $onlineCount 台在线)',
+      subtitle: '自动识别设备型号、系统与屏幕特征，实时显示在线状态与最后在线时间',
+      child: st.devices.isEmpty
+          ? Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Text(
+                '暂无已配对设备',
+                style: TextStyle(fontSize: 12.5, color: p.muted),
+              ),
+            )
+          : Column(
+              children: [
+                for (final d in st.devices)
+                  _buildDeviceCard(
+                    p,
+                    d,
+                    isCurrent: (st.currentDeviceId.isNotEmpty &&
+                            d.id == st.currentDeviceId) ||
+                        (activeProfileDeviceId.isNotEmpty &&
+                            d.id == activeProfileDeviceId),
+                  ),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildDeviceCard(
+    VibePalette p,
+    AuthorizedDeviceItem d, {
+    required bool isCurrent,
+  }) {
+    final onlineColor = d.online ? p.success : p.muted;
+    final scopeLabel = _networkScopeLabel(d.networkScope);
+    final ipPart = d.lastIp.isNotEmpty
+        ? (scopeLabel.isNotEmpty ? '$scopeLabel ${d.lastIp}' : d.lastIp)
+        : scopeLabel;
+    final fingerprint = d.installId.isNotEmpty
+        ? d.installId
+        : (d.tokenHint.isNotEmpty
+            ? d.tokenHint.toUpperCase()
+            : d.id.replaceFirst('dev-', '').toUpperCase());
+
+    final traits = <String>[
+      if (d.model.isNotEmpty && d.model != d.name) d.model,
+      d.osVersion.isNotEmpty ? d.osVersion : _platformLabel(d.platform),
+      if (d.screen.isNotEmpty) d.screen,
+      if (d.appVersion.isNotEmpty) 'App ${d.appVersion}',
+      if (ipPart.isNotEmpty) ipPart,
+      if (fingerprint.isNotEmpty) '特征 #$fingerprint',
+      if (_authMethodLabel(d.authMethod).isNotEmpty)
+        _authMethodLabel(d.authMethod),
+    ];
+
+    final primaryTimeLine = d.online
+        ? '当前在线${d.wsConnections > 1 ? " (${d.wsConnections} 个连接)" : ""} · 最近活跃 ${formatDeviceTime(d.lastUsedAt)}'
+        : '最后在线：${formatDeviceTime(d.lastUsedAt)}';
+
+    final secondaryMeta = <String>[
+      '首次配对：${formatDeviceTime(d.createdAt, includeRelative: false)}',
+      if (d.hostname.isNotEmpty) '主机名 ${d.hostname}',
+      if (d.locale.isNotEmpty) d.locale,
+      d.id,
+    ].join(' · ');
+
+    return Container(
+      margin: const EdgeInsets.only(top: 9),
+      padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+      decoration: BoxDecoration(
+        color: p.panelAlt,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isCurrent
+              ? p.accent.withValues(alpha: 0.55)
+              : (d.online ? p.success.withValues(alpha: 0.45) : p.border),
+          width: isCurrent ? 1.3 : 1.0,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: onlineColor.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Icon(_deviceIcon(d), size: 19, color: onlineColor),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      d.name,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.text,
+                      ),
+                    ),
+                    if (isCurrent)
+                      _miniPill(
+                        '本机',
+                        color: p.accent,
+                      ),
+                    _miniPill(
+                      d.online ? '● 在线' : '○ 离线',
+                      color: d.online ? p.success : p.muted,
                     ),
                   ],
-                )),
+                ),
+              ),
+              IconButton(
+                tooltip: '修改备注',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                onPressed: _busy ? null : () => _renameDevice(d),
+                icon: Icon(Icons.edit_outlined, size: 17, color: p.muted),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                onPressed: _busy
+                    ? null
+                    : () => _revokeDevice(d, isCurrent: isCurrent),
+                child: Text(
+                  '吊销',
+                  style: TextStyle(
+                    color: p.danger,
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (traits.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 5,
+              children: [
+                for (final t in traits) _traitChip(p, t),
+              ],
+            ),
+          ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Icon(
+                d.online
+                    ? Icons.wifi_tethering_rounded
+                    : Icons.schedule_rounded,
+                size: 13.5,
+                color: onlineColor,
+              ),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  primaryTimeLine,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: d.online ? FontWeight.w600 : FontWeight.w500,
+                    color: d.online ? p.success : p.text.withValues(alpha: 0.85),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            secondaryMeta,
+            style: TextStyle(fontSize: 10.5, color: p.muted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _miniPill(String label, {required Color color}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  Widget _traitChip(VibePalette p, String label) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(
+        color: p.bg.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: p.border),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10.5,
+          color: p.text.withValues(alpha: 0.88),
+        ),
+      ),
     );
   }
 
@@ -632,33 +930,37 @@ class _HostSecurityPageState extends ConsumerState<HostSecurityPage> {
     Widget? trailing,
     required Widget child,
   }) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: p.panel,
+    return Material(
+      color: p.panel,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.border),
+        side: BorderSide(color: p.border),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  style: TextStyle(
-                      fontSize: 14.5, fontWeight: FontWeight.w700, color: p.text),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: p.text),
+                  ),
                 ),
-              ),
-              if (trailing != null) trailing,
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(subtitle, style: TextStyle(fontSize: 11.5, color: p.muted)),
-          const SizedBox(height: 10),
-          child,
-        ],
+                if (trailing != null) trailing,
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(subtitle, style: TextStyle(fontSize: 11.5, color: p.muted)),
+            const SizedBox(height: 10),
+            child,
+          ],
+        ),
       ),
     );
   }

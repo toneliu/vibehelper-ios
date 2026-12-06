@@ -172,6 +172,7 @@ class AuthMessage extends ProtocolMessage {
     required this.token,
     this.clientName = 'unknown',
     this.platform = 'unknown',
+    this.deviceMeta,
     super.requestId,
     super.timestamp,
   });
@@ -179,6 +180,7 @@ class AuthMessage extends ProtocolMessage {
   final String token;
   final String clientName;
   final String platform;
+  final Map<String, dynamic>? deviceMeta;
 
   @override
   String get type => 'auth';
@@ -189,6 +191,8 @@ class AuthMessage extends ProtocolMessage {
         'token': token,
         'client_name': clientName,
         'platform': platform,
+        if (deviceMeta != null && deviceMeta!.isNotEmpty)
+          'device_meta': deviceMeta,
       };
 }
 
