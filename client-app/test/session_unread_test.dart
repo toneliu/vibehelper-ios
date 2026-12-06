@@ -323,4 +323,91 @@ void main() {
     expect(state.qualityPresetLabel, '高清');
     expect(state.fps, 15);
   });
+
+  test(
+      'startNewSession ignores all pre-existing sessions and only exits on a fresh session id',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'vh_active_host_id': 'linux',
+      'vh_host_profiles_v1': jsonEncode([
+        {
+          'id': 'linux',
+          'name': 'Linux',
+          'ws_url': 'ws://127.0.0.1:8765/ws',
+          'token': '',
+        },
+      ]),
+    });
+
+    final client = VibeSocketClient();
+    addTearDown(client.dispose);
+    final container = ProviderContainer(
+      overrides: [socketClientProvider.overrideWithValue(client)],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(settingsProvider.notifier).ready;
+    final ctrl = container.read(windowContentProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    final initialSessions = const [
+      AgentSessionItem(id: 's1', title: 'Session 1', turnCount: 4, updatedAt: '10:00'),
+      AgentSessionItem(id: 's2', title: 'Session 2', turnCount: 3, updatedAt: '10:01'),
+      AgentSessionItem(id: 's3', title: 'Session 3', turnCount: 2, updatedAt: '10:02'),
+    ];
+    ctrl.applyIncomingContentForTest(
+      makeContent(activeId: 's1', sessions: initialSessions),
+    );
+    expect(container.read(windowContentProvider).content?.activeSessionId, 's1');
+
+    // User taps 新建会话 -> must ignore updates for ANY pre-existing session (s1, s2, s3)
+    ctrl.startNewSession();
+    expect(container.read(windowContentProvider).awaitingNewSession, isTrue);
+    expect(container.read(windowContentProvider).content?.activeSessionId, isNull);
+
+    // Background activity causes Host to return s2 (a different pre-existing session than s1!)
+    ctrl.applyIncomingContentForTest(
+      makeContent(
+        activeId: 's2',
+        sessions: const [
+          AgentSessionItem(id: 's1', title: 'Session 1', turnCount: 4, updatedAt: '10:00'),
+          AgentSessionItem(id: 's2', title: 'Session 2', turnCount: 4, updatedAt: '10:03'),
+          AgentSessionItem(id: 's3', title: 'Session 3', turnCount: 2, updatedAt: '10:02'),
+        ],
+      ),
+    );
+    var st = container.read(windowContentProvider);
+    expect(st.awaitingNewSession, isTrue);
+    expect(st.content?.activeSessionId, isNull);
+    expect(st.content?.dialogBlocks, isEmpty);
+
+    // Another pre-existing session s3 arrives -> still stays on blank new session
+    ctrl.applyIncomingContentForTest(
+      makeContent(activeId: 's3', sessions: initialSessions),
+    );
+    st = container.read(windowContentProvider);
+    expect(st.awaitingNewSession, isTrue);
+    expect(st.content?.activeSessionId, isNull);
+
+    // Only a genuinely fresh session ID (s_fresh) exits awaitingNewSession
+    ctrl.applyIncomingContentForTest(
+      makeContent(
+        activeId: 's_fresh',
+        sessions: [
+          ...initialSessions,
+          const AgentSessionItem(
+            id: 's_fresh',
+            title: 'Fresh Chat',
+            turnCount: 1,
+            updatedAt: '10:04',
+          ),
+        ],
+      ),
+    );
+    st = container.read(windowContentProvider);
+    expect(st.awaitingNewSession, isFalse);
+    expect(st.content?.activeSessionId, 's_fresh');
+    expect(st.selectedSessionId, 's_fresh');
+    expect(st.content?.dialogBlocks, isNotEmpty);
+  });
 }

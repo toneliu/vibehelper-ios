@@ -106,6 +106,20 @@ class WindowContentState {
   }
 }
 
+final Expando<Set<String>> _excludedNewSessionIdsExpando =
+    Expando<Set<String>>('_excludedNewSessionIds');
+final Expando<int> _sessionIntentGenExpando =
+    Expando<int>('_sessionIntentGen');
+
+int _readSessionIntentGen(WindowContentController ctrl) =>
+    _sessionIntentGenExpando[ctrl] ?? 0;
+
+int _bumpSessionIntentGen(WindowContentController ctrl) {
+  final next = _readSessionIntentGen(ctrl) + 1;
+  _sessionIntentGenExpando[ctrl] = next;
+  return next;
+}
+
 class WindowContentController extends StateNotifier<WindowContentState> {
   WindowContentController(this._ref) : super(const WindowContentState()) {
     _msgSub = _client.messages.listen(_onPushedHostMessage);
@@ -134,6 +148,8 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         if (next == null && !_client.snapshot.isConnected) {
           return;
         }
+        _excludedNewSessionIdsExpando[this] = null;
+        _bumpSessionIntentGen(this);
         state = state.copyWith(
           clearSelectedSession: true,
           awaitingNewSession: false,
@@ -302,6 +318,8 @@ class WindowContentController extends StateNotifier<WindowContentState> {
 
   Future<void> _onActiveHostChanged(String nextHostId) async {
     _deletedSessionIds.clear();
+    _excludedNewSessionIdsExpando[this] = null;
+    _bumpSessionIntentGen(this);
     await Future.wait([_cacheStore.ensureLoaded(), _ensureReadMarksLoaded()]);
     if (_disposed || _activeHostId != nextHostId) return;
     final cached = _cacheStore.getLastForHost(nextHostId);
@@ -519,8 +537,11 @@ class WindowContentController extends StateNotifier<WindowContentState> {
     if (state.awaitingNewSession) {
       final prevId = state.previousSessionIdBeforeNew;
       final nextId = sanitized.activeSessionId;
+      final excluded = _excludedNewSessionIdsExpando[this];
+      final isPreExisting = (prevId != null && nextId == prevId) ||
+          (excluded != null && nextId != null && excluded.contains(nextId));
       final switchedToFresh =
-          nextId != null && nextId.isNotEmpty && nextId != prevId;
+          nextId != null && nextId.isNotEmpty && !isPreExisting;
       if (!switchedToFresh) {
         final cur = state.content;
         final blankKeepingMeta = WindowContentMessage(
@@ -560,6 +581,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
           clearError: true,
         );
       }
+      _excludedNewSessionIdsExpando[this] = null;
       _cacheResolved(sanitized);
       final nextUnread = _reconcileUnreadCounts(
         sanitized.sessions,
@@ -602,6 +624,16 @@ class WindowContentController extends StateNotifier<WindowContentState> {
 
   void _onPushedHostMessage(ProtocolMessage msg) {
     if (msg is WindowContentMessage && msg.requestId == 'push') {
+      final selectedId = state.selectedSessionId;
+      final incomingId = msg.activeSessionId;
+      if (!state.awaitingNewSession &&
+          selectedId != null &&
+          selectedId.isNotEmpty &&
+          incomingId != null &&
+          incomingId.isNotEmpty &&
+          incomingId != selectedId) {
+        return;
+      }
       final prevStatus = state.content?.agentStatus;
       state = _applyIncomingContent(msg);
       if (!state.awaitingNewSession &&
@@ -614,8 +646,16 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   }
 
   void startNewSession() {
+    _bumpSessionIntentGen(this);
     final cur = state.content;
     final prevId = cur?.activeSessionId ?? state.selectedSessionId;
+    final excluded = <String>{
+      if (prevId != null && prevId.isNotEmpty) prevId,
+      if (cur != null)
+        for (final s in cur.sessions)
+          if (s.id.isNotEmpty) s.id,
+    };
+    _excludedNewSessionIdsExpando[this] = excluded;
     final cleared = WindowContentMessage(
       targetWindowId: cur?.targetWindowId,
       windowTitle: cur?.windowTitle ?? '',
@@ -652,6 +692,8 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   }
 
   void cancelAwaitingNewSession() {
+    _excludedNewSessionIdsExpando[this] = null;
+    _bumpSessionIntentGen(this);
     state = state.copyWith(
       awaitingNewSession: false,
       clearPreviousSessionId: true,
@@ -665,6 +707,8 @@ class WindowContentController extends StateNotifier<WindowContentState> {
   }
 
   void selectSession(String? sessionId, {String? title}) {
+    _excludedNewSessionIdsExpando[this] = null;
+    _bumpSessionIntentGen(this);
     if (sessionId == null || sessionId.isEmpty) {
       state = state.copyWith(
         clearSelectedSession: true,
@@ -768,6 +812,8 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         ? const <AgentSessionItem>[]
         : cur.sessions.where((s) => s.id != sessionId).toList();
     if (wasActive) {
+      _excludedNewSessionIdsExpando[this] = null;
+      _bumpSessionIntentGen(this);
       final cleared = cur == null
           ? null
           : WindowContentMessage(
@@ -866,6 +912,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
     await Future.wait([_cacheStore.ensureLoaded(), _ensureReadMarksLoaded()]);
     if (_disposed) return;
 
+    final reqGen = _readSessionIntentGen(this);
     final base = _resolveDeltaBase(
       resetSession: resetSession,
       forceFull: forceFull,
@@ -902,6 +949,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         ),
         timeout: const Duration(seconds: 12),
       );
+      if (_disposed || _readSessionIntentGen(this) != reqGen) return;
       if (resp is WindowContentMessage) {
         state = _applyIncomingContent(resp);
       } else if (resp is ErrorMessage) {
@@ -910,6 +958,7 @@ class WindowContentController extends StateNotifier<WindowContentState> {
         state = state.copyWith(isLoadingContent: false);
       }
     } catch (e) {
+      if (_disposed || _readSessionIntentGen(this) != reqGen) return;
       state = state.copyWith(isLoadingContent: false, error: '读取窗口内容失败: $e');
     }
   }
