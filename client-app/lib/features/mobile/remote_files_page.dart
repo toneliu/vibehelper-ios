@@ -11,6 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
+import '../reader/code_highlighter.dart';
+import '../reader/vibe_markdown_view.dart';
 import 'git_changes_sheet.dart';
 
 const String _kSortPrefsKey = 'vh_files_sort_v1';
@@ -457,76 +459,100 @@ class _RemoteFilesPageState extends State<RemoteFilesPage> {
     final canEdit = editable || data['can_edit_full'] == true;
     final realPath = (data['path'] as String?) ?? path;
     final mtime = (data['mtime'] as num?)?.toDouble();
+    final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
+    final isMd = isMarkdownExt(ext);
+    var renderMd = isMd;
 
     final action = await showDialog<String>(
       context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: p.panel,
-        insetPadding: const EdgeInsets.all(14),
-        child: SizedBox(
-          width: double.maxFinite,
-          height: MediaQuery.of(ctx).size.height * 0.72,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        truncated ? '$name (仅显示前128KB)' : name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          color: p.text,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Dialog(
+          backgroundColor: p.panel,
+          insetPadding: const EdgeInsets.all(14),
+          child: SizedBox(
+            width: double.maxFinite,
+            height: MediaQuery.of(ctx).size.height * 0.72,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 8, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          truncated ? '$name (仅显示前128KB)' : name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.text,
+                          ),
                         ),
                       ),
-                    ),
-                    if (canEdit)
+                      if (isMd)
+                        IconButton(
+                          tooltip: renderMd ? '查看源码' : '渲染预览',
+                          icon: Icon(
+                            renderMd ? Icons.code_rounded : Icons.article_rounded,
+                            size: 19,
+                            color: p.accent,
+                          ),
+                          onPressed: () =>
+                              setDialogState(() => renderMd = !renderMd),
+                        ),
+                      if (canEdit)
+                        IconButton(
+                          tooltip: '编辑',
+                          icon: Icon(Icons.edit_note_rounded,
+                              size: 21, color: p.accent),
+                          onPressed: () => Navigator.of(ctx).pop('edit'),
+                        ),
                       IconButton(
-                        tooltip: '编辑',
-                        icon: Icon(Icons.edit_note_rounded, size: 21, color: p.accent),
-                        onPressed: () => Navigator.of(ctx).pop('edit'),
+                        tooltip: '复制全文',
+                        icon: Icon(Icons.copy_rounded, size: 18, color: p.accent),
+                        onPressed: () async {
+                          await Clipboard.setData(ClipboardData(text: text));
+                          if (ctx.mounted) _snack('已复制文件内容');
+                        },
                       ),
-                    IconButton(
-                      tooltip: '复制全文',
-                      icon: Icon(Icons.copy_rounded, size: 18, color: p.accent),
-                      onPressed: () async {
-                        await Clipboard.setData(ClipboardData(text: text));
-                        if (ctx.mounted) _snack('已复制文件内容');
-                      },
-                    ),
-                    IconButton(
-                      tooltip: '下载并用系统打开',
-                      icon: Icon(Icons.download_rounded, size: 19, color: p.accent),
-                      onPressed: () => Navigator.of(ctx).pop('download'),
-                    ),
-                    IconButton(
-                      icon: Icon(Icons.close_rounded, size: 19, color: p.muted),
-                      onPressed: () => Navigator.of(ctx).pop(),
-                    ),
-                  ],
-                ),
-              ),
-              Divider(height: 1, color: p.border),
-              Expanded(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(12),
-                  child: SelectableText(
-                    text,
-                    style: TextStyle(
-                      fontSize: 12,
-                      height: 1.4,
-                      fontFamily: 'monospace',
-                      color: p.text,
-                    ),
+                      IconButton(
+                        tooltip: '下载并用系统打开',
+                        icon: Icon(Icons.download_rounded,
+                            size: 19, color: p.accent),
+                        onPressed: () => Navigator.of(ctx).pop('download'),
+                      ),
+                      IconButton(
+                        icon: Icon(Icons.close_rounded, size: 19, color: p.muted),
+                        onPressed: () => Navigator.of(ctx).pop(),
+                      ),
+                    ],
                   ),
                 ),
-              ),
-            ],
+                Divider(height: 1, color: p.border),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.all(renderMd ? 14 : 12),
+                    child: renderMd
+                        ? VibeMarkdownView(
+                            data: text,
+                            baseColor: p.text,
+                            baseFontSize: 14.0,
+                          )
+                        : SelectableText(
+                            text,
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.4,
+                              fontFamily: 'monospace',
+                              color: p.text,
+                            ),
+                          ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

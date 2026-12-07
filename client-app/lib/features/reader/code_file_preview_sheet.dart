@@ -16,6 +16,24 @@ import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
 import 'code_highlighter.dart';
 import 'media_attachments.dart';
+import 'vibe_markdown_view.dart';
+
+final Expando<bool> _renderMarkdownExpando = Expando<bool>('render_markdown');
+
+bool _isMarkdownRendered(_CodeFilePreviewSheetState state, String ext) {
+  if (!isMarkdownExt(ext)) return false;
+  final manual = _renderMarkdownExpando[state];
+  if (manual != null) return manual;
+  return state.widget.startLine == null;
+}
+
+String? _parentDirOf(String filePath) {
+  final s = filePath.trim();
+  final idx = math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  if (idx > 0) return s.substring(0, idx);
+  if (idx == 0) return '/';
+  return null;
+}
 
 const Set<String> kPreviewImageExts = {
   'png',
@@ -2483,41 +2501,83 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
         ],
       );
     }
+    final ext = _extensionOf(_fileName);
+    final isMd = isMarkdownExt(ext);
+    final showMd = _isMarkdownRendered(this, ext);
     return Row(
       children: [
-        OutlinedButton.icon(
-          onPressed: _copyAll,
-          style: OutlinedButton.styleFrom(
-            visualDensity: VisualDensity.compact,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            side: BorderSide(color: p.border),
-          ),
-          icon: Icon(
-            _copiedAll ? Icons.check_rounded : Icons.copy_rounded,
-            size: 14,
-            color: _copiedAll ? p.success : p.text,
-          ),
-          label: Text(
-            _copiedAll ? '已复制' : '复制全文',
-            style: TextStyle(
-              fontSize: 12,
-              color: _copiedAll ? p.success : p.text,
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isMd) ...[
+                  OutlinedButton.icon(
+                    key: const ValueKey('vh_md_render_toggle'),
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _renderMarkdownExpando[this] = !showMd;
+                      });
+                    },
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      side: BorderSide(color: p.accent.withValues(alpha: 0.5)),
+                    ),
+                    icon: Icon(
+                      showMd ? Icons.code_rounded : Icons.article_rounded,
+                      size: 14,
+                      color: p.accent,
+                    ),
+                    label: Text(
+                      showMd ? '查看源码' : '渲染预览',
+                      style: TextStyle(fontSize: 12, color: p.accent),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                OutlinedButton.icon(
+                  onPressed: _copyAll,
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    side: BorderSide(color: p.border),
+                  ),
+                  icon: Icon(
+                    _copiedAll ? Icons.check_rounded : Icons.copy_rounded,
+                    size: 14,
+                    color: _copiedAll ? p.success : p.text,
+                  ),
+                  label: Text(
+                    _copiedAll ? '已复制' : '复制全文',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _copiedAll ? p.success : p.text,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _quoteToChat,
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: p.accent,
+                    foregroundColor: Colors.white,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                  ),
+                  icon: const Icon(Icons.send_rounded, size: 14),
+                  label: const Text('引用到对话', style: TextStyle(fontSize: 12)),
+                ),
+              ],
             ),
           ),
         ),
         const SizedBox(width: 8),
-        FilledButton.icon(
-          onPressed: _quoteToChat,
-          style: FilledButton.styleFrom(
-            visualDensity: VisualDensity.compact,
-            backgroundColor: p.accent,
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-          ),
-          icon: const Icon(Icons.send_rounded, size: 14),
-          label: const Text('引用到对话', style: TextStyle(fontSize: 12)),
-        ),
-        const Spacer(),
         Text(
           '${_lines.length} 行${_truncated ? ' (已截断)' : ''}',
           style: TextStyle(fontSize: 11, color: p.muted),
@@ -2888,6 +2948,39 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
         (fn) {
           if (mounted) setState(fn);
         },
+      );
+    }
+
+    if (_isMarkdownRendered(this, ext)) {
+      final linkBaseDir = _parentDirOf(_resolvedPath) ?? widget.baseDir;
+      return Container(
+        color: p.bg,
+        width: double.infinity,
+        child: Scrollbar(
+          controller: _vScrollCtrl,
+          child: SingleChildScrollView(
+            controller: _vScrollCtrl,
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+            child: VibeMarkdownView(
+              data: _text,
+              baseColor: p.text,
+              baseFontSize: 14.5,
+              onTapFileLink: (rawTarget) {
+                unawaited(
+                  openCodeFilePreviewSheet(
+                    context,
+                    hostHttpBase: widget.hostHttpBase,
+                    hostToken: widget.hostToken,
+                    tlsCertSha256: widget.tlsCertSha256,
+                    rawPath: rawTarget,
+                    baseDir: linkBaseDir,
+                    onQuoteToChat: widget.onQuoteToChat,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
       );
     }
 

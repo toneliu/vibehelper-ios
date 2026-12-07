@@ -1758,5 +1758,110 @@ void main() {
       );
       expect(resyncedDev1.map((e) => e['path']), ['/tmp/legacy_doc.md']);
     });
+
+    testWidgets(
+      'openCodeFilePreviewSheet defaults to rendered Markdown for .md and toggles to raw source',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+        HttpServer? server;
+        final previewDone = Completer<void>();
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            if (req.uri.path == '/api/files/preview') {
+              req.response.statusCode = 200;
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'ok': true,
+                  'data': {
+                    'path': '/tmp/notes.md',
+                    'name': 'notes.md',
+                    'text': '# 标题一\n\n这是 **加粗内容**',
+                    'truncated': false,
+                  },
+                }),
+              );
+              await req.response.close();
+              if (!previewDone.isCompleted) previewDone.complete();
+              return;
+            }
+            req.response.statusCode = 404;
+            await req.response.close();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await server?.close(force: true);
+          });
+        });
+
+        final hostBase = 'http://127.0.0.1:${server!.port}';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () {
+                    unawaited(
+                      openCodeFilePreviewSheet(
+                        ctx,
+                        hostHttpBase: hostBase,
+                        hostToken: 'tok',
+                        rawPath: '/tmp/notes.md',
+                      ),
+                    );
+                  },
+                  child: const Text('OpenMD'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('OpenMD'));
+        await tester.pump();
+        for (int i = 0; i < 60 && !previewDone.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        for (int i = 0;
+            i < 30 && find.byType(VibeMarkdownView).evaluate().isEmpty;
+            i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+
+        final toggleBtn = find.byKey(const ValueKey('vh_md_render_toggle'));
+        expect(find.byType(VibeMarkdownView), findsOneWidget);
+        expect(toggleBtn, findsOneWidget);
+        expect(find.text('查看源码'), findsOneWidget);
+        expect(find.text('标题一'), findsOneWidget);
+        expect(find.text('# 标题一'), findsNothing);
+
+        // Toggle to raw source view
+        await tester.tap(toggleBtn);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(VibeMarkdownView), findsNothing);
+        expect(find.text('渲染预览'), findsOneWidget);
+        expect(find.text('# 标题一'), findsOneWidget);
+
+        // Toggle back to rendered Markdown view
+        await tester.tap(toggleBtn);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(VibeMarkdownView), findsOneWidget);
+        expect(find.text('查看源码'), findsOneWidget);
+      },
+    );
   });
 }
