@@ -696,6 +696,11 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
         sessions.where((s) => s.id == activeId).firstOrNull ??
             (sessions.isNotEmpty ? sessions.first : null);
     setActiveChatFavoriteBaseDir(activeSession?.projectPath);
+    setActiveChatFavoriteHost(
+      hostHttpBase: hostHttpBase,
+      hostToken: hostToken,
+      tlsCertSha256: settings.activeHost.tlsCertSha256,
+    );
 
     final draftBox = (content != null && content.inputBoxes.isNotEmpty)
         ? content.inputBoxes.first

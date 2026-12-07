@@ -1344,6 +1344,12 @@ void main() {
         await tester.runAsync(() async {
           server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
           server!.listen((req) async {
+            if (req.uri.path == '/api/files/favorites') {
+              await req.drain<void>();
+              req.response.statusCode = 404;
+              await req.response.close();
+              return;
+            }
             if (req.uri.path == '/api/files/preview') {
               final reqPath = req.uri.queryParameters['path'] ?? '';
               listedPaths.add(reqPath);
@@ -1387,6 +1393,10 @@ void main() {
           'vh_ws_url': 'ws://127.0.0.1:${server!.port}/ws',
           'vh_token': 'tok',
         });
+        setActiveChatFavoriteHost(hostHttpBase: '', hostToken: '');
+        addTearDown(
+          () => setActiveChatFavoriteHost(hostHttpBase: '', hostToken: ''),
+        );
         await tester.runAsync(() => loadFavoritePaths(force: true));
 
         final contentState = WindowContentState(
@@ -1451,6 +1461,9 @@ void main() {
 
         // Open favorites sheet from floating button below search
         await tester.tap(favFab);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 60)),
+        );
         await tester.pumpAndSettle();
         expect(find.text('收藏夹'), findsOneWidget);
         expect(find.text('fav_dir'), findsOneWidget);
@@ -1473,11 +1486,19 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(favFab);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 60)),
+        );
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('vh_fav_delete_/tmp/fav_dir')),
         );
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 60)),
+        );
         await tester.pumpAndSettle();
+        // Flush any remaining 5s HttpClient connect timers cleanly.
+        await tester.pump(const Duration(seconds: 6));
 
         expect(favoritePathsNotifier.value, isEmpty);
         expect(find.text('暂无收藏的路径'), findsOneWidget);
@@ -1488,9 +1509,13 @@ void main() {
       'search bar auto-collapses back to search button on blank tap and session change',
       (tester) async {
         SharedPreferences.setMockInitialValues(<String, Object>{
-          'vh_ws_url': 'ws://127.0.0.1:8765/ws',
-          'vh_token': 'tok',
+          'vh_ws_url': '',
+          'vh_token': '',
         });
+        setActiveChatFavoriteHost(hostHttpBase: '', hostToken: '');
+        addTearDown(
+          () => setActiveChatFavoriteHost(hostHttpBase: '', hostToken: ''),
+        );
         await tester.runAsync(() => loadFavoritePaths(force: true));
 
         WindowContentState makeState(String sid) => WindowContentState(
@@ -1573,6 +1598,7 @@ void main() {
 
     test('loadFavoritePaths migrates percent-encoded paths and labels to Chinese',
         () async {
+      setActiveChatFavoriteHost(hostHttpBase: '', hostToken: '');
       const legacyPath =
           '/home/zm002/%E6%96%87%E6%A1%A3/Obsidian/2026-12-07-X%E8%B5%9A%E9%92%B1.md';
       const legacyLabel = '2026-12-07-X%E8%B5%9A%E9%92%B1.md';
@@ -1603,6 +1629,134 @@ void main() {
       final migrated = prefs.getString('vh_favorite_paths_v1') ?? '';
       expect(migrated, contains('2026-12-07-X赚钱.md'));
       expect(migrated, isNot(contains('%E8%B5%9A')));
+    });
+
+    test(
+        'favorites sync across devices via host API, migrate legacy local items once, and propagate deletes',
+        () async {
+      final prevHttpOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      addTearDown(() {
+        HttpOverrides.global = prevHttpOverrides;
+        setActiveChatFavoriteHost(hostHttpBase: '', hostToken: '');
+      });
+
+      final serverItems = <Map<String, dynamic>>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        if (req.uri.path == '/api/files/favorites') {
+          if (req.method == 'GET') {
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'data': {'items': serverItems},
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.method == 'POST') {
+            final bodyStr = await utf8.decoder.bind(req).join();
+            final body = jsonDecode(bodyStr) as Map<String, dynamic>;
+            final path = (body['path'] as String?) ?? '';
+            final already = serverItems.any((e) => e['path'] == path);
+            if (!already && path.isNotEmpty) {
+              serverItems.insert(0, {
+                'path': path,
+                'label': (body['label'] as String?) ?? path.split('/').last,
+                'base_dir': (body['base_dir'] as String?) ?? '',
+                'added_at': body['added_at'] ?? 1,
+              });
+            }
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'data': {'added': !already, 'items': serverItems},
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (req.method == 'DELETE') {
+            final path = req.uri.queryParameters['path'] ?? '';
+            final before = serverItems.length;
+            serverItems.removeWhere((e) => e['path'] == path);
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'ok': true,
+                'data': {
+                  'removed': serverItems.length != before,
+                  'items': serverItems,
+                },
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final hostBase = 'http://127.0.0.1:${server.port}';
+
+      // Device 1 starts with legacy local favorites before Host sync existed
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'vh_favorite_paths_v1': jsonEncode([
+          {
+            'path': '/tmp/legacy_doc.md',
+            'label': 'legacy_doc.md',
+            'base_dir': '',
+            'added_at': 10,
+          },
+        ]),
+      });
+      setActiveChatFavoriteHost(hostHttpBase: hostBase, hostToken: 'tok');
+      final syncedDev1 = await syncFavoritePathsFromHost(
+        hostHttpBase: hostBase,
+        hostToken: 'tok',
+      );
+      expect(syncedDev1.map((e) => e['path']), ['/tmp/legacy_doc.md']);
+      expect(serverItems.map((e) => e['path']), ['/tmp/legacy_doc.md']);
+
+      // Device 1 adds a new favorite -> pushed to Host
+      expect(await addFavoritePath('/tmp/shared_dir'), isTrue);
+      expect(
+        serverItems.map((e) => e['path']),
+        ['/tmp/shared_dir', '/tmp/legacy_doc.md'],
+      );
+
+      // Simulate Device 2 (fresh SharedPreferences) connecting to same Host
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      setActiveChatFavoriteHost(hostHttpBase: '', hostToken: '');
+      setActiveChatFavoriteHost(hostHttpBase: hostBase, hostToken: 'tok');
+      final syncedDev2 = await syncFavoritePathsFromHost(
+        hostHttpBase: hostBase,
+        hostToken: 'tok',
+      );
+      expect(
+        syncedDev2.map((e) => e['path']),
+        ['/tmp/shared_dir', '/tmp/legacy_doc.md'],
+      );
+
+      // Device 2 deletes `/tmp/shared_dir` -> propagated to Host
+      await removeFavoritePath('/tmp/shared_dir');
+      expect(serverItems.map((e) => e['path']), ['/tmp/legacy_doc.md']);
+
+      // Device 1 syncs again -> sees deletion cleanly with no zombie resurrection
+      final resyncedDev1 = await syncFavoritePathsFromHost(
+        hostHttpBase: hostBase,
+        hostToken: 'tok',
+      );
+      expect(resyncedDev1.map((e) => e['path']), ['/tmp/legacy_doc.md']);
     });
   });
 }

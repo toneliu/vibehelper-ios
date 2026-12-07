@@ -843,10 +843,60 @@ final ValueNotifier<List<Map<String, dynamic>>> favoritePathsNotifier =
     ValueNotifier<List<Map<String, dynamic>>>(const []);
 bool _favoritePathsLoaded = false;
 String? _activeChatFavoriteBaseDir;
+String _activeFavHostHttpBase = '';
+String _activeFavHostToken = '';
+String _activeFavTlsCertSha256 = '';
+String _activeFavHostKey = '';
+int _favSyncSeq = 0;
+
+String _favHostKeyFromBase(String base) {
+  final uri = Uri.tryParse(base.trim());
+  if (uri == null || uri.host.isEmpty) return '';
+  final port = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+  return '${uri.host}_$port'.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+}
+
+String _favPrefsKeyForCurrentHost() {
+  return _activeFavHostKey.isEmpty
+      ? _kFavoritePathsPrefsKey
+      : 'vh_favorite_paths_host_$_activeFavHostKey';
+}
+
+String _favMigratedKeyForHost(String hostKey) =>
+    'vh_fav_migrated_host_$hostKey';
 
 void setActiveChatFavoriteBaseDir(String? dir) {
   final trimmed = dir?.trim() ?? '';
   _activeChatFavoriteBaseDir = trimmed.isNotEmpty ? trimmed : null;
+}
+
+void setActiveChatFavoriteHost({
+  required String hostHttpBase,
+  required String hostToken,
+  String tlsCertSha256 = '',
+}) {
+  final base = hostHttpBase.trim().replaceFirst(RegExp(r'/+$'), '');
+  final tok = hostToken.trim();
+  final tls = tlsCertSha256.trim();
+  if (base == _activeFavHostHttpBase &&
+      tok == _activeFavHostToken &&
+      tls == _activeFavTlsCertSha256) {
+    return;
+  }
+  _activeFavHostHttpBase = base;
+  _activeFavHostToken = tok;
+  _activeFavTlsCertSha256 = tls;
+  _activeFavHostKey = _favHostKeyFromBase(base);
+  _favoritePathsLoaded = false;
+  if (base.isNotEmpty) {
+    unawaited(
+      syncFavoritePathsFromHost(
+        hostHttpBase: base,
+        hostToken: tok,
+        tlsCertSha256: tls,
+      ),
+    );
+  }
 }
 
 String normalizeFavoritePath(String rawTarget, {String? baseDir}) {
@@ -868,13 +918,52 @@ String normalizeFavoritePath(String rawTarget, {String? baseDir}) {
   return p;
 }
 
+List<Map<String, dynamic>> _normalizeFavoriteItemsList(dynamic rawList) {
+  final items = <Map<String, dynamic>>[];
+  if (rawList is! List) return items;
+  final seen = <String>{};
+  for (final entry in rawList) {
+    if (entry is! Map) continue;
+    final map = Map<String, dynamic>.from(entry);
+    final entryBase = ((map['base_dir'] as String?) ?? '').trim();
+    final rawEntryPath = (map['path'] as String?) ?? '';
+    final p = normalizeFavoritePath(
+      rawEntryPath,
+      baseDir: entryBase.isNotEmpty ? entryBase : null,
+    );
+    if (p.isEmpty || !seen.add(p)) continue;
+    final rawLabel = ((map['label'] as String?) ?? '').trim();
+    final baseName = _CodeFilePreviewSheetState._basename(p);
+    final decodedLabel = rawLabel.isNotEmpty
+        ? _decodePercentEncodedPath(rawLabel)
+        : baseName;
+    final finalLabel = decodedLabel.isNotEmpty ? decodedLabel : baseName;
+    items.add(<String, dynamic>{
+      'path': p,
+      'label': finalLabel,
+      'base_dir': entryBase,
+      'added_at': (map['added_at'] is num)
+          ? (map['added_at'] as num).toInt()
+          : 0,
+    });
+  }
+  return items;
+}
+
 Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async {
   if (!force && _favoritePathsLoaded) {
     return favoritePathsNotifier.value;
   }
   try {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_kFavoritePathsPrefsKey);
+    final hostKey = _activeFavHostKey;
+    final prefsKey = _favPrefsKeyForCurrentHost();
+    String? raw = prefs.getString(prefsKey);
+    if (raw == null &&
+        hostKey.isNotEmpty &&
+        prefs.getBool(_favMigratedKeyForHost(hostKey)) != true) {
+      raw = prefs.getString(_kFavoritePathsPrefsKey);
+    }
     final items = <Map<String, dynamic>>[];
     bool needsPersist = false;
     if (raw != null && raw.trim().isNotEmpty) {
@@ -884,8 +973,12 @@ Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async
         for (final entry in decoded) {
           if (entry is! Map) continue;
           final map = Map<String, dynamic>.from(entry);
+          final entryBase = ((map['base_dir'] as String?) ?? '').trim();
           final rawEntryPath = (map['path'] as String?) ?? '';
-          final p = normalizeFavoritePath(rawEntryPath);
+          final p = normalizeFavoritePath(
+            rawEntryPath,
+            baseDir: entryBase.isNotEmpty ? entryBase : null,
+          );
           if (p.isEmpty || !seen.add(p)) {
             if (rawEntryPath.isNotEmpty) needsPersist = true;
             continue;
@@ -903,7 +996,7 @@ Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async
           items.add(<String, dynamic>{
             'path': p,
             'label': finalLabel,
-            'base_dir': ((map['base_dir'] as String?) ?? '').trim(),
+            'base_dir': entryBase,
             'added_at': (map['added_at'] is num)
                 ? (map['added_at'] as num).toInt()
                 : 0,
@@ -915,7 +1008,7 @@ Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async
     final snapshot = List<Map<String, dynamic>>.unmodifiable(items);
     favoritePathsNotifier.value = snapshot;
     if (needsPersist) {
-      await prefs.setString(_kFavoritePathsPrefsKey, jsonEncode(snapshot));
+      await prefs.setString(prefsKey, jsonEncode(snapshot));
     }
     return favoritePathsNotifier.value;
   } catch (_) {
@@ -930,8 +1023,154 @@ Future<void> _saveFavoritePaths(List<Map<String, dynamic>> items) async {
   _favoritePathsLoaded = true;
   try {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kFavoritePathsPrefsKey, jsonEncode(snapshot));
+    await prefs.setString(_favPrefsKeyForCurrentHost(), jsonEncode(snapshot));
   } catch (_) {}
+}
+
+Future<List<Map<String, dynamic>>?> _pushFavoriteItemToHost(
+  String base,
+  String token,
+  String tls,
+  Map<String, dynamic> item,
+) async {
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: tls,
+    connectionTimeout: const Duration(seconds: 5),
+  );
+  try {
+    final uri = Uri.parse('$base/api/files/favorites').replace(
+      queryParameters: <String, String>{
+        if (token.isNotEmpty) 'token': token,
+      },
+    );
+    final req = await client.postUrl(uri);
+    applyAuthHeaders(req, token);
+    req.headers.contentType = ContentType.json;
+    req.write(
+      jsonEncode(<String, dynamic>{
+        'path': item['path'],
+        'label': item['label'],
+        'base_dir': item['base_dir'] ?? '',
+        'added_at': item['added_at'] ?? 0,
+      }),
+    );
+    final resp = await req.close().timeout(const Duration(seconds: 6));
+    final bodyStr = await utf8.decoder
+        .bind(resp)
+        .join()
+        .timeout(const Duration(seconds: 6));
+    if (resp.statusCode == 200) {
+      final parsed = jsonDecode(bodyStr);
+      if (parsed is Map && parsed['ok'] == true && parsed['data'] is Map) {
+        final data = Map<String, dynamic>.from(parsed['data'] as Map);
+        return _normalizeFavoriteItemsList(data['items']);
+      }
+    }
+  } catch (_) {
+  } finally {
+    client.close(force: true);
+  }
+  return null;
+}
+
+Future<List<Map<String, dynamic>>> syncFavoritePathsFromHost({
+  String? hostHttpBase,
+  String? hostToken,
+  String? tlsCertSha256,
+}) async {
+  final base = (hostHttpBase ?? _activeFavHostHttpBase)
+      .trim()
+      .replaceFirst(RegExp(r'/+$'), '');
+  final token = (hostToken ?? _activeFavHostToken).trim();
+  final tls = (tlsCertSha256 ?? _activeFavTlsCertSha256).trim();
+  final hostKey =
+      base.isNotEmpty ? _favHostKeyFromBase(base) : _activeFavHostKey;
+  if (base.isNotEmpty && _activeFavHostHttpBase.isEmpty) {
+    _activeFavHostHttpBase = base;
+    _activeFavHostToken = token;
+    _activeFavTlsCertSha256 = tls;
+    _activeFavHostKey = hostKey;
+  }
+
+  final seq = ++_favSyncSeq;
+  await loadFavoritePaths(force: true);
+  if (base.isEmpty) {
+    return favoritePathsNotifier.value;
+  }
+
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: tls,
+    connectionTimeout: const Duration(seconds: 5),
+  );
+  try {
+    final uri = Uri.parse('$base/api/files/favorites').replace(
+      queryParameters: <String, String>{
+        if (token.isNotEmpty) 'token': token,
+      },
+    );
+    final req = await client.getUrl(uri);
+    applyAuthHeaders(req, token);
+    final resp = await req.close().timeout(const Duration(seconds: 6));
+    final bodyStr = await utf8.decoder
+        .bind(resp)
+        .join()
+        .timeout(const Duration(seconds: 6));
+    if (seq != _favSyncSeq) {
+      return favoritePathsNotifier.value;
+    }
+    if (resp.statusCode == 200) {
+      final decoded = jsonDecode(bodyStr);
+      if (decoded is Map && decoded['ok'] == true && decoded['data'] is Map) {
+        final data = Map<String, dynamic>.from(decoded['data'] as Map);
+        var authoritative = _normalizeFavoriteItemsList(data['items']);
+        final prefs = await SharedPreferences.getInstance();
+        final migrated = hostKey.isEmpty ||
+            (prefs.getBool(_favMigratedKeyForHost(hostKey)) == true);
+        if (authoritative.isEmpty && !migrated) {
+          final seen = <String>{};
+          final toMigrate = <Map<String, dynamic>>[];
+          final rawLegacy = prefs.getString(_kFavoritePathsPrefsKey);
+          if (rawLegacy != null && rawLegacy.trim().isNotEmpty) {
+            try {
+              for (final item
+                  in _normalizeFavoriteItemsList(jsonDecode(rawLegacy))) {
+                final p = (item['path'] as String?) ?? '';
+                if (p.isNotEmpty && seen.add(p)) {
+                  toMigrate.add(item);
+                }
+              }
+            } catch (_) {}
+          }
+          for (final item in favoritePathsNotifier.value) {
+            final p = (item['path'] as String?) ?? '';
+            if (p.isNotEmpty && seen.add(p)) {
+              toMigrate.add(item);
+            }
+          }
+          for (final item in toMigrate.reversed) {
+            final updated = await _pushFavoriteItemToHost(base, token, tls, item);
+            if (seq != _favSyncSeq) {
+              return favoritePathsNotifier.value;
+            }
+            if (updated != null) {
+              authoritative = updated;
+            }
+          }
+        }
+        if (hostKey.isNotEmpty && !migrated) {
+          await prefs.setBool(_favMigratedKeyForHost(hostKey), true);
+        }
+        if (seq != _favSyncSeq) {
+          return favoritePathsNotifier.value;
+        }
+        await _saveFavoritePaths(authoritative);
+      }
+    }
+  } catch (_) {
+  } finally {
+    client.close(force: true);
+  }
+  return favoritePathsNotifier.value;
 }
 
 bool isPathFavorited(String rawPath, {String? baseDir}) {
@@ -952,16 +1191,30 @@ Future<bool> addFavoritePath(String rawPath, {String? baseDir}) async {
   }
   final effectiveBase =
       (baseDir != null && baseDir.trim().isNotEmpty) ? baseDir.trim() : (_activeChatFavoriteBaseDir ?? '');
+  final newItem = <String, dynamic>{
+    'path': norm,
+    'label': _CodeFilePreviewSheetState._basename(norm),
+    'base_dir': effectiveBase,
+    'added_at': DateTime.now().millisecondsSinceEpoch,
+  };
   final next = <Map<String, dynamic>>[
-    <String, dynamic>{
-      'path': norm,
-      'label': _CodeFilePreviewSheetState._basename(norm),
-      'base_dir': effectiveBase,
-      'added_at': DateTime.now().millisecondsSinceEpoch,
-    },
+    newItem,
     ...favoritePathsNotifier.value,
   ];
   await _saveFavoritePaths(next);
+
+  final base = _activeFavHostHttpBase;
+  if (base.isNotEmpty) {
+    final synced = await _pushFavoriteItemToHost(
+      base,
+      _activeFavHostToken,
+      _activeFavTlsCertSha256,
+      newItem,
+    );
+    if (synced != null && _activeFavHostHttpBase == base) {
+      await _saveFavoritePaths(synced);
+    }
+  }
   return true;
 }
 
@@ -976,6 +1229,43 @@ Future<void> removeFavoritePath(String rawPath, {String? baseDir}) async {
       })
       .toList();
   await _saveFavoritePaths(next);
+
+  final base = _activeFavHostHttpBase;
+  final deleteTarget = norm.isNotEmpty ? norm : rawTrim;
+  if (base.isNotEmpty && deleteTarget.isNotEmpty) {
+    final client = createPinnedHttpClient(
+      pinnedCertSha256: _activeFavTlsCertSha256,
+      connectionTimeout: const Duration(seconds: 5),
+    );
+    try {
+      final token = _activeFavHostToken;
+      final uri = Uri.parse('$base/api/files/favorites').replace(
+        queryParameters: <String, String>{
+          'path': deleteTarget,
+          if (baseDir != null && baseDir.trim().isNotEmpty)
+            'base_dir': baseDir.trim(),
+          if (token.isNotEmpty) 'token': token,
+        },
+      );
+      final req = await client.deleteUrl(uri);
+      applyAuthHeaders(req, token);
+      final resp = await req.close().timeout(const Duration(seconds: 6));
+      final bodyStr = await utf8.decoder
+          .bind(resp)
+          .join()
+          .timeout(const Duration(seconds: 6));
+      if (resp.statusCode == 200 && _activeFavHostHttpBase == base) {
+        final parsed = jsonDecode(bodyStr);
+        if (parsed is Map && parsed['ok'] == true && parsed['data'] is Map) {
+          final data = Map<String, dynamic>.from(parsed['data'] as Map);
+          await _saveFavoritePaths(_normalizeFavoriteItemsList(data['items']));
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close(force: true);
+    }
+  }
 }
 
 IconData _favoritePathIcon(String path) {
@@ -996,7 +1286,18 @@ Future<void> openFavoritePathsSheet(
   String? currentProjectPath,
   ValueChanged<String>? onQuoteToChat,
 }) async {
-  unawaited(loadFavoritePaths());
+  setActiveChatFavoriteHost(
+    hostHttpBase: hostHttpBase,
+    hostToken: hostToken,
+    tlsCertSha256: tlsCertSha256,
+  );
+  unawaited(
+    syncFavoritePathsFromHost(
+      hostHttpBase: hostHttpBase,
+      hostToken: hostToken,
+      tlsCertSha256: tlsCertSha256,
+    ),
+  );
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -1068,35 +1369,65 @@ Future<void> openFavoritePathsSheet(
                         ),
                         const Spacer(),
                         if (canQuickAddProj)
-                          TextButton.icon(
+                          Flexible(
+                            child: TextButton.icon(
+                              onPressed: () {
+                                HapticFeedback.selectionClick();
+                                unawaited(() async {
+                                  await addFavoritePath(curProj);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.maybeOf(context)
+                                        ?.showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          '已收藏项目目录：${_CodeFilePreviewSheetState._basename(curProj)}',
+                                        ),
+                                        duration:
+                                            const Duration(milliseconds: 1200),
+                                      ),
+                                    );
+                                  }
+                                }());
+                              },
+                              icon: Icon(Icons.bookmark_add_outlined,
+                                  size: 15, color: p.accent),
+                              label: Text(
+                                '收藏当前项目目录',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.accent,
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (hostHttpBase.trim().isNotEmpty)
+                          IconButton(
+                            tooltip: '同步收藏',
+                            visualDensity: VisualDensity.compact,
                             onPressed: () {
                               HapticFeedback.selectionClick();
                               unawaited(() async {
-                                await addFavoritePath(curProj);
+                                await syncFavoritePathsFromHost(
+                                  hostHttpBase: hostHttpBase,
+                                  hostToken: hostToken,
+                                  tlsCertSha256: tlsCertSha256,
+                                );
                                 if (context.mounted) {
                                   ScaffoldMessenger.maybeOf(context)
                                       ?.showSnackBar(
-                                    SnackBar(
-                                      content: Text(
-                                        '已收藏项目目录：${_CodeFilePreviewSheetState._basename(curProj)}',
-                                      ),
-                                      duration:
-                                          const Duration(milliseconds: 1200),
+                                    const SnackBar(
+                                      content: Text('已从主机同步收藏夹'),
+                                      duration: Duration(milliseconds: 1000),
                                     ),
                                   );
                                 }
                               }());
                             },
-                            icon: Icon(Icons.bookmark_add_outlined,
-                                size: 15, color: p.accent),
-                            label: Text(
-                              '收藏当前项目目录',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: p.accent,
-                              ),
-                            ),
+                            icon: Icon(Icons.refresh_rounded,
+                                size: 19, color: p.muted),
                           ),
                         IconButton(
                           tooltip: '关闭',
