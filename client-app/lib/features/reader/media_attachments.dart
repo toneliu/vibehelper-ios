@@ -58,6 +58,63 @@ String formatFileSize(int bytes) {
 bool get _inlinePlaybackSupported =>
     !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
 
+Future<int?> _probeMediaHttpStatus(String url) async {
+  final uri = Uri.tryParse(url);
+  if (uri == null || !uri.hasScheme) return null;
+  final qp = Map<String, String>.from(uri.queryParameters)..['raw'] = '1';
+  final probeUri = uri.replace(queryParameters: qp);
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+  try {
+    final headReq = await client.headUrl(probeUri);
+    final headResp =
+        await headReq.close().timeout(const Duration(seconds: 6));
+    await headResp.drain<void>().catchError((_) {});
+    if (headResp.statusCode != 405) return headResp.statusCode;
+
+    final getReq = await client.getUrl(probeUri);
+    getReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+    final getResp =
+        await getReq.close().timeout(const Duration(seconds: 6));
+    await getResp.drain<void>().catchError((_) {});
+    return getResp.statusCode;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Future<String> _diagnoseMediaPlaybackError(
+  String url, {
+  required bool isAudio,
+  required Object error,
+  bool concise = false,
+}) async {
+  final code = await _probeMediaHttpStatus(url);
+  final kind = isAudio ? '音频' : '视频';
+  if (code == 404) {
+    return concise
+        ? '文件不存在 (HTTP 404)'
+        : '$kind文件不存在，可能尚未生成或已被移动/删除 (HTTP 404)';
+  }
+  if (code == 403) {
+    return concise
+        ? '无权访问 (HTTP 403)'
+        : '主机拒绝访问该$kind路径 (HTTP 403)';
+  }
+  if (code == 401) {
+    return concise
+        ? '令牌无效 (HTTP 401)'
+        : '未授权：主机令牌无效 (HTTP 401)';
+  }
+  if (code != null && code >= 500) {
+    return concise
+        ? '主机错误 (HTTP $code)'
+        : '主机读取$kind失败 (HTTP $code)';
+  }
+  return concise ? '无法播放' : '$kind加载失败：$error';
+}
+
 bool get _isMobile => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
 const _textPreviewExts = {
@@ -533,7 +590,12 @@ class _AudioAttachmentCardState extends State<_AudioAttachmentCard> {
       await ctrl.play();
     } catch (e) {
       await ctrl.dispose();
-      _error = '无法播放';
+      _error = await _diagnoseMediaPlaybackError(
+        widget.url,
+        isAudio: true,
+        error: e,
+        concise: true,
+      );
     }
     if (mounted) setState(() => _loading = false);
   }
@@ -678,8 +740,13 @@ class _MediaPlayerPageState extends State<MediaPlayerPage> {
       setState(() {});
       _ctrl.play();
       _scheduleHide();
-    }).catchError((Object e) {
-      if (mounted) setState(() => _error = '视频加载失败：$e');
+    }).catchError((Object e) async {
+      final msg = await _diagnoseMediaPlaybackError(
+        widget.url,
+        isAudio: widget.isAudio,
+        error: e,
+      );
+      if (mounted) setState(() => _error = msg);
     });
   }
 
@@ -696,6 +763,7 @@ class _MediaPlayerPageState extends State<MediaPlayerPage> {
   }
 
   void _scheduleHide() {
+    if (widget.isAudio) return;
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 3), () {
       if (mounted && _ctrl.value.isPlaying) {
@@ -808,11 +876,58 @@ class _MediaPlayerPageState extends State<MediaPlayerPage> {
                     )
                   : !ready
                       ? const CircularProgressIndicator(color: Colors.white)
-                      : AspectRatio(
-                          aspectRatio:
-                              v.aspectRatio > 0 ? v.aspectRatio : 16 / 9,
-                          child: VideoPlayer(_ctrl),
-                        ),
+                      : widget.isAudio
+                          ? Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                SizedBox(
+                                  width: 1,
+                                  height: 1,
+                                  child: VideoPlayer(_ctrl),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 32),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 96,
+                                        height: 96,
+                                        decoration: BoxDecoration(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.10),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: const Icon(
+                                          Icons.audiotrack_rounded,
+                                          color: Colors.white70,
+                                          size: 46,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 16),
+                                      Text(
+                                        widget.title,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 15,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 84),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            )
+                          : AspectRatio(
+                              aspectRatio:
+                                  v.aspectRatio > 0 ? v.aspectRatio : 16 / 9,
+                              child: VideoPlayer(_ctrl),
+                            ),
             ),
             if (ready && v.isBuffering)
               const Center(

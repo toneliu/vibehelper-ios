@@ -634,6 +634,127 @@ Widget _buildDirBody(
   );
 }
 
+final Expando<int> _binaryFileSizeExpando = Expando<int>('binary_file_size');
+
+int? _parseMediaTotalSize(HttpClientResponse resp) {
+  final contentRange = resp.headers.value('content-range')?.trim() ?? '';
+  if (contentRange.isNotEmpty) {
+    final m = RegExp(r'^bytes\s+(?:\d+-\d+|\*)/(\d+)$', caseSensitive: false)
+        .firstMatch(contentRange);
+    if (m != null) {
+      final parsed = int.tryParse(m.group(1)!);
+      if (parsed != null && parsed >= 0) return parsed;
+    }
+  }
+  final len = resp.contentLength;
+  return len >= 0 ? len : null;
+}
+
+Future<void> _fetchBinaryMetaPreview(
+  _CodeFilePreviewSheetState state,
+  String base,
+  void Function(VoidCallback) applyState,
+) async {
+  _binaryFileSizeExpando[state] = null;
+  final token = state.widget.hostToken.trim();
+  final candidates = state._candidateMediaPaths();
+  final client = createPinnedHttpClient(
+    pinnedCertSha256: state.widget.tlsCertSha256,
+    connectionTimeout: const Duration(seconds: 8),
+  );
+
+  try {
+    String? lastErr;
+    for (int i = 0; i < candidates.length; i++) {
+      final (candPath, baseDir) = candidates[i];
+      final baseUri = state._buildMediaUri(
+        base,
+        candPath,
+        baseDir: baseDir,
+        includeTokenQuery: true,
+      );
+      final qp = Map<String, String>.from(baseUri.queryParameters)
+        ..['raw'] = '1';
+      final uri = baseUri.replace(queryParameters: qp);
+
+      final headReq = await client.headUrl(uri);
+      applyAuthHeaders(headReq, token);
+      HttpClientResponse resp =
+          await headReq.close().timeout(const Duration(seconds: 10));
+      await resp.drain<void>().catchError((_) {});
+
+      if (resp.statusCode == 405) {
+        final getReq = await client.getUrl(uri);
+        applyAuthHeaders(getReq, token);
+        getReq.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
+        resp = await getReq.close().timeout(const Duration(seconds: 10));
+        await resp.drain<void>().catchError((_) {});
+      }
+
+      if (!state.mounted) return;
+
+      if (resp.statusCode == 200 ||
+          resp.statusCode == 206 ||
+          resp.statusCode == 416) {
+        _binaryFileSizeExpando[state] = _parseMediaTotalSize(resp);
+        applyState(() {
+          state._loading = false;
+          state._error = null;
+          state._isBinaryFile = true;
+          state._resolvedPath = candPath;
+          state._fileName = _CodeFilePreviewSheetState._basename(candPath);
+        });
+        return;
+      }
+
+      if (resp.statusCode == 404) {
+        if (i + 1 < candidates.length) {
+          continue;
+        }
+        lastErr =
+            '文件不存在：$candPath\n该文件可能尚未生成、已被移动或仅为示例路径 (HTTP 404)';
+        break;
+      }
+      if (resp.statusCode == 403) {
+        lastErr = '主机拒绝访问受保护路径 (HTTP 403)';
+        break;
+      }
+      if (resp.statusCode == 401) {
+        lastErr = '未授权：主机令牌无效 (HTTP 401)';
+        break;
+      }
+      lastErr = '无法访问该文件 (HTTP ${resp.statusCode})';
+      break;
+    }
+
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = lastErr ?? '无法访问该文件';
+    });
+  } on TimeoutException {
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = '检查文件超时，请检查主机连接';
+    });
+  } on SocketException catch (e) {
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = '无法连接到主机: ${e.message}';
+    });
+  } catch (e) {
+    if (!state.mounted) return;
+    applyState(() {
+      state._loading = false;
+      state._error = '加载文件失败: $e';
+    });
+  } finally {
+    client.close(force: true);
+  }
+}
+
 class _CodeFilePreviewSheet extends StatefulWidget {
   const _CodeFilePreviewSheet({
     required this.hostHttpBase,
@@ -802,15 +923,9 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
       return;
     }
 
-    final candidates = _candidateMediaPaths();
     if (isKnownBinaryExt(ext)) {
-      final preferredPath = candidates.first.$1;
-      setState(() {
-        _loading = false;
-        _error = null;
-        _isBinaryFile = true;
-        _resolvedPath = preferredPath;
-        _fileName = _basename(preferredPath);
+      await _fetchBinaryMetaPreview(this, base, (fn) {
+        if (mounted) setState(fn);
       });
       return;
     }
@@ -901,7 +1016,7 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
         if (resp.statusCode == 400 &&
             msg != null &&
             msg.contains('二进制文件')) {
-          final fallbackPath = candidates.first.$1;
+          final fallbackPath = _candidateMediaPaths().first.$1;
           setState(() {
             _loading = false;
             _error = null;
@@ -1580,6 +1695,10 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
     final canPlayInline = isMediaPlayableExt(ext) &&
         !kIsWeb &&
         (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+    final fileSize = _binaryFileSizeExpando[this];
+    final sizeLabel = fileSize == null
+        ? ''
+        : (fileSize == 0 ? '0 B' : formatFileSize(fileSize));
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -1618,6 +1737,26 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
                     color: p.text,
                   ),
                 ),
+                if (sizeLabel.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: p.panelAlt,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Text(
+                      sizeLabel,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: p.muted,
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 6),
                 Text(
                   isMediaPlayableExt(ext)

@@ -351,9 +351,18 @@ void main() {
 
         HttpServer? server;
         final previewHandled = Completer<void>();
+        final pdfMediaHandled = Completer<void>();
         await tester.runAsync(() async {
           server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
           server!.listen((req) async {
+            if (req.uri.path == '/api/media' &&
+                req.uri.queryParameters['path'] == '/tmp/report.pdf') {
+              req.response.statusCode = 200;
+              req.response.headers.contentLength = 2048;
+              await req.response.close();
+              if (!pdfMediaHandled.isCompleted) pdfMediaHandled.complete();
+              return;
+            }
             if (req.uri.path == '/api/files/preview') {
               req.response.statusCode = 400;
               req.response.headers.contentType = ContentType.json;
@@ -420,7 +429,21 @@ void main() {
         );
 
         await tester.tap(find.text('OpenPDF'));
+        await tester.pump();
+        for (int i = 0; i < 60 && !pdfMediaHandled.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        for (int i = 0; i < 20 && find.text('下载并打开').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
         await tester.pumpAndSettle();
+        expect(find.text('2.0 KB'), findsOneWidget);
         expect(find.text('下载并打开'), findsOneWidget);
         expect(find.text('引用到对话'), findsOneWidget);
         expect(find.text('重试'), findsNothing);
@@ -447,6 +470,168 @@ void main() {
         expect(find.text('下载并打开'), findsOneWidget);
         expect(find.text('引用到对话'), findsOneWidget);
         expect(find.text('重试'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'openCodeFilePreviewSheet reports 404 for missing audio and shows play card for existing wav + 405 fallback',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+        HttpServer? server;
+        final methodsByPath = <String, List<String>>{};
+        String? sawRangeHeader;
+        Completer<void> reqDone = Completer<void>();
+
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            final p = req.uri.queryParameters['path'] ?? '';
+            methodsByPath.putIfAbsent(p, () => []).add(req.method);
+            if (req.uri.path == '/api/media' && p == '/tmp/existing_voice.wav') {
+              req.response.statusCode = 200;
+              req.response.headers.contentLength = 4096;
+              await req.response.close();
+              if (!reqDone.isCompleted) reqDone.complete();
+              return;
+            }
+            if (req.uri.path == '/api/media' && p == '/tmp/legacy_host.wav') {
+              if (req.method == 'HEAD') {
+                req.response.statusCode = 405;
+                await req.response.close();
+                return;
+              }
+              sawRangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+              req.response.statusCode = 206;
+              req.response.headers.set('content-range', 'bytes 0-0/8192');
+              req.response.headers.contentLength = 1;
+              req.response.add([0]);
+              await req.response.close();
+              if (!reqDone.isCompleted) reqDone.complete();
+              return;
+            }
+            req.response.statusCode = 404;
+            await req.response.close();
+            if (!reqDone.isCompleted) reqDone.complete();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await server?.close(force: true);
+          });
+        });
+
+        final hostBase = 'http://127.0.0.1:${server!.port}';
+        Future<void> pumpUntil(Finder finder) async {
+          for (int i = 0; i < 60 && !reqDone.isCompleted; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+          }
+          for (int i = 0; i < 30 && finder.evaluate().isEmpty; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 25)),
+            );
+            await tester.pump(const Duration(milliseconds: 25));
+          }
+          await tester.pumpAndSettle();
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Column(
+                children: [
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          openCodeFilePreviewSheet(
+                            ctx,
+                            hostHttpBase: hostBase,
+                            hostToken: 'tok',
+                            rawPath: '/tmp/missing_voice.wav',
+                          ),
+                        );
+                      },
+                      child: const Text('MissingWav'),
+                    ),
+                  ),
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          openCodeFilePreviewSheet(
+                            ctx,
+                            hostHttpBase: hostBase,
+                            hostToken: 'tok',
+                            rawPath: '/tmp/existing_voice.wav',
+                          ),
+                        );
+                      },
+                      child: const Text('ExistingWav'),
+                    ),
+                  ),
+                  Builder(
+                    builder: (ctx) => ElevatedButton(
+                      onPressed: () {
+                        unawaited(
+                          openCodeFilePreviewSheet(
+                            ctx,
+                            hostHttpBase: hostBase,
+                            hostToken: 'tok',
+                            rawPath: '/tmp/legacy_host.wav',
+                          ),
+                        );
+                      },
+                      child: const Text('LegacyWav'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('MissingWav'));
+        await tester.pump();
+        await pumpUntil(find.text('重试'));
+        expect(find.textContaining('文件不存在'), findsOneWidget);
+        expect(find.text('重试'), findsOneWidget);
+        expect(find.text('在线播放'), findsNothing);
+        expect(find.text('下载并打开'), findsNothing);
+
+        await tester.tap(find.byIcon(Icons.close_rounded));
+        await tester.pumpAndSettle();
+
+        reqDone = Completer<void>();
+        await tester.tap(find.text('ExistingWav'));
+        await tester.pump();
+        await pumpUntil(find.text('下载并打开'));
+        expect(methodsByPath['/tmp/existing_voice.wav'], ['HEAD']);
+        expect(find.text('4.0 KB'), findsOneWidget);
+        expect(find.text('下载并打开'), findsOneWidget);
+        if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+          expect(find.text('在线播放'), findsOneWidget);
+        }
+
+        await tester.tap(find.byIcon(Icons.close_rounded));
+        await tester.pumpAndSettle();
+
+        reqDone = Completer<void>();
+        await tester.tap(find.text('LegacyWav'));
+        await tester.pump();
+        await pumpUntil(find.text('下载并打开'));
+        expect(methodsByPath['/tmp/legacy_host.wav'], ['HEAD', 'GET']);
+        expect(sawRangeHeader, 'bytes=0-0');
+        expect(find.text('8.0 KB'), findsOneWidget);
+        expect(find.text('下载并打开'), findsOneWidget);
+        if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+          expect(find.text('在线播放'), findsOneWidget);
+        }
       },
     );
 
