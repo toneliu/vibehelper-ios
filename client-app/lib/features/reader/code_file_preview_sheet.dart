@@ -109,6 +109,22 @@ bool isKnownBinaryExt(String ext) {
       kPreviewBinaryExts.contains(n);
 }
 
+String _decodePercentEncodedPath(String path) {
+  if (!path.contains('%')) return path;
+  try {
+    return Uri.decodeFull(path);
+  } on ArgumentError {
+    return path.replaceAllMapped(RegExp(r'(?:%[0-9A-Fa-f]{2})+'), (m) {
+      final token = m.group(0)!;
+      try {
+        return Uri.decodeComponent(token);
+      } on ArgumentError {
+        return token;
+      }
+    });
+  }
+}
+
 /// Parses file link targets such as:
 /// - `file:///path/to/file#L10-L20`
 /// - `file:///path/to/file#L10`
@@ -159,6 +175,8 @@ bool isKnownBinaryExt(String ext) {
       }
     }
   }
+
+  pathPart = _decodePercentEncodedPath(pathPart);
 
   // Handle `#L10` or `#L10-L20` or `#L10-20` when not already extracted via URI
   final hashIdx = pathPart.lastIndexOf('#');
@@ -858,6 +876,7 @@ Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_kFavoritePathsPrefsKey);
     final items = <Map<String, dynamic>>[];
+    bool needsPersist = false;
     if (raw != null && raw.trim().isNotEmpty) {
       final decoded = jsonDecode(raw);
       if (decoded is List) {
@@ -865,14 +884,25 @@ Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async
         for (final entry in decoded) {
           if (entry is! Map) continue;
           final map = Map<String, dynamic>.from(entry);
-          final p = normalizeFavoritePath((map['path'] as String?) ?? '');
-          if (p.isEmpty || !seen.add(p)) continue;
-          final label = ((map['label'] as String?) ?? '').trim();
+          final rawEntryPath = (map['path'] as String?) ?? '';
+          final p = normalizeFavoritePath(rawEntryPath);
+          if (p.isEmpty || !seen.add(p)) {
+            if (rawEntryPath.isNotEmpty) needsPersist = true;
+            continue;
+          }
+          final rawLabel = ((map['label'] as String?) ?? '').trim();
+          final baseName = _CodeFilePreviewSheetState._basename(p);
+          final decodedLabel = rawLabel.isNotEmpty
+              ? _decodePercentEncodedPath(rawLabel)
+              : baseName;
+          final finalLabel =
+              decodedLabel.isNotEmpty ? decodedLabel : baseName;
+          if (p != rawEntryPath || finalLabel != rawLabel) {
+            needsPersist = true;
+          }
           items.add(<String, dynamic>{
             'path': p,
-            'label': label.isNotEmpty
-                ? label
-                : _CodeFilePreviewSheetState._basename(p),
+            'label': finalLabel,
             'base_dir': ((map['base_dir'] as String?) ?? '').trim(),
             'added_at': (map['added_at'] is num)
                 ? (map['added_at'] as num).toInt()
@@ -882,7 +912,11 @@ Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async
       }
     }
     _favoritePathsLoaded = true;
-    favoritePathsNotifier.value = List<Map<String, dynamic>>.unmodifiable(items);
+    final snapshot = List<Map<String, dynamic>>.unmodifiable(items);
+    favoritePathsNotifier.value = snapshot;
+    if (needsPersist) {
+      await prefs.setString(_kFavoritePathsPrefsKey, jsonEncode(snapshot));
+    }
     return favoritePathsNotifier.value;
   } catch (_) {
     _favoritePathsLoaded = true;

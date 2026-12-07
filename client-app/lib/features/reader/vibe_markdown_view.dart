@@ -879,7 +879,9 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
         final closeBracket = token.indexOf('](');
         final rawLabel = token.substring(isImage ? 2 : 1, closeBracket).trim();
         final url = token.substring(closeBracket + 2, token.length - 1).trim();
-        final segs = url
+        final isFileUrl = _isFileLinkUrl(url);
+        final segSource = isFileUrl ? parseFileLinkTarget(url).path : url;
+        final segs = segSource
             .split('#')
             .first
             .split(RegExp(r'[\\/]'))
@@ -890,7 +892,7 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
         final labelText = rawLabel.isNotEmpty ? rawLabel : fallbackLabel;
         final displayLabel = isImage ? '🖼 $labelText' : labelText;
         TapGestureRecognizer? rec;
-        if (_isFileLinkUrl(url)) {
+        if (isFileUrl) {
           if (widget.onTapFileLink != null) {
             rec = _newFileLinkRecognizer(
                 this, url, () => widget.onTapFileLink!(url));

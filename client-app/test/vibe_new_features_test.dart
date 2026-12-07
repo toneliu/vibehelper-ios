@@ -67,6 +67,18 @@ void main() {
       expect(res.startLine, isNull);
       expect(res.endLine, isNull);
     });
+
+    test('decodes percent-encoded UTF-8 file:// URI and preserves literal %', () {
+      final decoded = parseFileLinkTarget(
+        'file:///home/zm002/%E6%96%87%E6%A1%A3/2026-12-07-X%E8%B5%9A%E9%92%B1.md#L5',
+      );
+      expect(decoded.path, '/home/zm002/文档/2026-12-07-X赚钱.md');
+      expect(decoded.startLine, 5);
+      expect(decoded.endLine, isNull);
+
+      final withLiteralPct = parseFileLinkTarget('/tmp/50%_done.md');
+      expect(withLiteralPct.path, '/tmp/50%_done.md');
+    });
   });
 
   group('Git & DevProxy models', () {
@@ -1558,5 +1570,39 @@ void main() {
         expect(searchFab, findsOneWidget);
       },
     );
+
+    test('loadFavoritePaths migrates percent-encoded paths and labels to Chinese',
+        () async {
+      const legacyPath =
+          '/home/zm002/%E6%96%87%E6%A1%A3/Obsidian/2026-12-07-X%E8%B5%9A%E9%92%B1.md';
+      const legacyLabel = '2026-12-07-X%E8%B5%9A%E9%92%B1.md';
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'vh_favorite_paths_v1': jsonEncode([
+          {
+            'path': legacyPath,
+            'label': legacyLabel,
+            'base_dir': '',
+            'added_at': 123,
+          },
+        ]),
+      });
+
+      final loaded = await loadFavoritePaths(force: true);
+      expect(loaded, hasLength(1));
+      expect(
+        loaded.first['path'],
+        '/home/zm002/文档/Obsidian/2026-12-07-X赚钱.md',
+      );
+      expect(loaded.first['label'], '2026-12-07-X赚钱.md');
+      expect(
+        favoritePathsNotifier.value.first['label'],
+        '2026-12-07-X赚钱.md',
+      );
+
+      final prefs = await SharedPreferences.getInstance();
+      final migrated = prefs.getString('vh_favorite_paths_v1') ?? '';
+      expect(migrated, contains('2026-12-07-X赚钱.md'));
+      expect(migrated, isNot(contains('%E8%B5%9A')));
+    });
   });
 }
