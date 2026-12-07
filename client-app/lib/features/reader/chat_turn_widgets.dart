@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme.dart';
 import '../../protocol/messages.dart';
 import '../connection/connection_controller.dart';
+import 'code_file_preview_sheet.dart';
 import 'media_attachments.dart';
 import 'vibe_markdown_view.dart';
 
@@ -1015,6 +1016,17 @@ class _ChatTurnCardState extends State<ChatTurnCard> {
                       ? InkWell(
                           onTap: () =>
                               widget.onTapFileLink!(item.filePath.trim()),
+                          onLongPress: () {
+                            HapticFeedback.mediumImpact();
+                            unawaited(
+                              showChatPathLongPressSheet(
+                                context,
+                                rawTarget: item.filePath.trim(),
+                                onOpen: () =>
+                                    widget.onTapFileLink!(item.filePath.trim()),
+                              ),
+                            );
+                          },
                           child: Text(
                             item.filePath,
                             maxLines: 1,

@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/pinned_http_client.dart';
@@ -499,6 +500,70 @@ Widget _buildDirHeaderActions(
                 label: Text('刷新', style: TextStyle(fontSize: 12, color: p.text)),
               ),
               const SizedBox(width: 8),
+              Builder(
+                builder: (_) {
+                  if (!_favoritePathsLoaded) {
+                    unawaited(loadFavoritePaths());
+                  }
+                  return ValueListenableBuilder<List<Map<String, dynamic>>>(
+                    valueListenable: favoritePathsNotifier,
+                    builder: (ctx, __, ___) {
+                      final alreadyFav = isPathFavorited(cwd);
+                      final label = _CodeFilePreviewSheetState._basename(cwd);
+                      return OutlinedButton.icon(
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          unawaited(() async {
+                            if (alreadyFav) {
+                              await removeFavoritePath(cwd);
+                            } else {
+                              await addFavoritePath(cwd);
+                            }
+                            if (context.mounted) {
+                              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    alreadyFav
+                                        ? '已从收藏移除：$label'
+                                        : '已添加到收藏：$label',
+                                  ),
+                                  duration:
+                                      const Duration(milliseconds: 1100),
+                                ),
+                              );
+                            }
+                          }());
+                        },
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          side: BorderSide(
+                            color: alreadyFav
+                                ? p.accent.withValues(alpha: 0.6)
+                                : p.border,
+                          ),
+                        ),
+                        icon: Icon(
+                          alreadyFav
+                              ? Icons.check_rounded
+                              : Icons.bookmark_add_outlined,
+                          size: 14,
+                          color: alreadyFav ? p.accent : p.text,
+                        ),
+                        label: Text(
+                          alreadyFav ? '已收藏' : '收藏',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: alreadyFav ? p.accent : p.text,
+                          ),
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+              const SizedBox(width: 8),
               FilledButton.icon(
                 onPressed: state._quoteToChat,
                 style: FilledButton.styleFrom(
@@ -753,6 +818,579 @@ Future<void> _fetchBinaryMetaPreview(
   } finally {
     client.close(force: true);
   }
+}
+
+const String _kFavoritePathsPrefsKey = 'vh_favorite_paths_v1';
+final ValueNotifier<List<Map<String, dynamic>>> favoritePathsNotifier =
+    ValueNotifier<List<Map<String, dynamic>>>(const []);
+bool _favoritePathsLoaded = false;
+String? _activeChatFavoriteBaseDir;
+
+void setActiveChatFavoriteBaseDir(String? dir) {
+  final trimmed = dir?.trim() ?? '';
+  _activeChatFavoriteBaseDir = trimmed.isNotEmpty ? trimmed : null;
+}
+
+String normalizeFavoritePath(String rawTarget, {String? baseDir}) {
+  final parsed = parseFileLinkTarget(rawTarget);
+  String p = parsed.path.trim();
+  if (p.isEmpty) return '';
+  final effectiveBase =
+      (baseDir != null && baseDir.trim().isNotEmpty) ? baseDir.trim() : _activeChatFavoriteBaseDir;
+  if (effectiveBase != null &&
+      effectiveBase.isNotEmpty &&
+      _CodeFilePreviewSheetState._isRelativePath(p)) {
+    p = _CodeFilePreviewSheetState._joinBaseDir(effectiveBase, p);
+  }
+  if (!RegExp(r'^[A-Za-z]:[/\\]?$').hasMatch(p)) {
+    while (p.length > 1 && (p.endsWith('/') || p.endsWith('\\'))) {
+      p = p.substring(0, p.length - 1);
+    }
+  }
+  return p;
+}
+
+Future<List<Map<String, dynamic>>> loadFavoritePaths({bool force = false}) async {
+  if (!force && _favoritePathsLoaded) {
+    return favoritePathsNotifier.value;
+  }
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kFavoritePathsPrefsKey);
+    final items = <Map<String, dynamic>>[];
+    if (raw != null && raw.trim().isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final seen = <String>{};
+        for (final entry in decoded) {
+          if (entry is! Map) continue;
+          final map = Map<String, dynamic>.from(entry);
+          final p = normalizeFavoritePath((map['path'] as String?) ?? '');
+          if (p.isEmpty || !seen.add(p)) continue;
+          final label = ((map['label'] as String?) ?? '').trim();
+          items.add(<String, dynamic>{
+            'path': p,
+            'label': label.isNotEmpty
+                ? label
+                : _CodeFilePreviewSheetState._basename(p),
+            'base_dir': ((map['base_dir'] as String?) ?? '').trim(),
+            'added_at': (map['added_at'] is num)
+                ? (map['added_at'] as num).toInt()
+                : 0,
+          });
+        }
+      }
+    }
+    _favoritePathsLoaded = true;
+    favoritePathsNotifier.value = List<Map<String, dynamic>>.unmodifiable(items);
+    return favoritePathsNotifier.value;
+  } catch (_) {
+    _favoritePathsLoaded = true;
+    return favoritePathsNotifier.value;
+  }
+}
+
+Future<void> _saveFavoritePaths(List<Map<String, dynamic>> items) async {
+  final snapshot = List<Map<String, dynamic>>.unmodifiable(items);
+  favoritePathsNotifier.value = snapshot;
+  _favoritePathsLoaded = true;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kFavoritePathsPrefsKey, jsonEncode(snapshot));
+  } catch (_) {}
+}
+
+bool isPathFavorited(String rawPath, {String? baseDir}) {
+  final norm = normalizeFavoritePath(rawPath, baseDir: baseDir);
+  if (norm.isEmpty) return false;
+  for (final item in favoritePathsNotifier.value) {
+    if ((item['path'] as String?) == norm) return true;
+  }
+  return false;
+}
+
+Future<bool> addFavoritePath(String rawPath, {String? baseDir}) async {
+  await loadFavoritePaths();
+  final norm = normalizeFavoritePath(rawPath, baseDir: baseDir);
+  if (norm.isEmpty) return false;
+  for (final item in favoritePathsNotifier.value) {
+    if ((item['path'] as String?) == norm) return false;
+  }
+  final effectiveBase =
+      (baseDir != null && baseDir.trim().isNotEmpty) ? baseDir.trim() : (_activeChatFavoriteBaseDir ?? '');
+  final next = <Map<String, dynamic>>[
+    <String, dynamic>{
+      'path': norm,
+      'label': _CodeFilePreviewSheetState._basename(norm),
+      'base_dir': effectiveBase,
+      'added_at': DateTime.now().millisecondsSinceEpoch,
+    },
+    ...favoritePathsNotifier.value,
+  ];
+  await _saveFavoritePaths(next);
+  return true;
+}
+
+Future<void> removeFavoritePath(String rawPath, {String? baseDir}) async {
+  await loadFavoritePaths();
+  final rawTrim = rawPath.trim();
+  final norm = normalizeFavoritePath(rawPath, baseDir: baseDir);
+  final next = favoritePathsNotifier.value
+      .where((item) {
+        final p = (item['path'] as String?) ?? '';
+        return p != rawTrim && (norm.isEmpty || p != norm);
+      })
+      .toList();
+  await _saveFavoritePaths(next);
+}
+
+IconData _favoritePathIcon(String path) {
+  final ext = _CodeFilePreviewSheetState._extensionOf(path);
+  if (ext.isEmpty) return Icons.folder_rounded;
+  if (isImagePreviewExt(ext)) return Icons.image_rounded;
+  if (isMediaPlayableExt(ext)) return Icons.play_circle_fill_rounded;
+  if (isCodeHighlightExt(ext)) return Icons.code_rounded;
+  if (kPreviewBinaryExts.contains(ext)) return Icons.folder_zip_rounded;
+  return Icons.description_outlined;
+}
+
+Future<void> openFavoritePathsSheet(
+  BuildContext context, {
+  required String hostHttpBase,
+  required String hostToken,
+  String tlsCertSha256 = '',
+  String? currentProjectPath,
+  ValueChanged<String>? onQuoteToChat,
+}) async {
+  unawaited(loadFavoritePaths());
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (sheetCtx) {
+      final p = VibeTheme.paletteOf(sheetCtx);
+      return FractionallySizedBox(
+        heightFactor: 0.72,
+        child: Container(
+          decoration: BoxDecoration(
+            color: p.bg,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+            border: Border.all(color: p.border),
+          ),
+          child: ValueListenableBuilder<List<Map<String, dynamic>>>(
+            valueListenable: favoritePathsNotifier,
+            builder: (ctx, items, _) {
+              final curProj = currentProjectPath?.trim() ?? '';
+              final canQuickAddProj =
+                  curProj.isNotEmpty && !isPathFavorited(curProj);
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      margin: const EdgeInsets.only(top: 10, bottom: 6),
+                      decoration: BoxDecoration(
+                        color: p.muted.withValues(alpha: 0.35),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(14, 4, 10, 10),
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: p.border)),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.folder_open_rounded,
+                            size: 19, color: p.accent),
+                        const SizedBox(width: 8),
+                        Text(
+                          '收藏夹',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: p.text,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: p.accent.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '${items.length}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: p.accent,
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        if (canQuickAddProj)
+                          TextButton.icon(
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              unawaited(() async {
+                                await addFavoritePath(curProj);
+                                if (context.mounted) {
+                                  ScaffoldMessenger.maybeOf(context)
+                                      ?.showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        '已收藏项目目录：${_CodeFilePreviewSheetState._basename(curProj)}',
+                                      ),
+                                      duration:
+                                          const Duration(milliseconds: 1200),
+                                    ),
+                                  );
+                                }
+                              }());
+                            },
+                            icon: Icon(Icons.bookmark_add_outlined,
+                                size: 15, color: p.accent),
+                            label: Text(
+                              '收藏当前项目目录',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: p.accent,
+                              ),
+                            ),
+                          ),
+                        IconButton(
+                          tooltip: '关闭',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => Navigator.of(sheetCtx).pop(),
+                          icon: Icon(Icons.close_rounded,
+                              size: 20, color: p.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: items.isEmpty
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.folder_off_outlined,
+                                      size: 36, color: p.muted),
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    '暂无收藏的路径',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: p.text,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '在对话中长按任意目录或文件路径，即可添加到收藏夹快速打开',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: p.muted,
+                                      height: 1.45,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 10),
+                            itemCount: items.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 7),
+                            itemBuilder: (_, idx) {
+                              final item = items[idx];
+                              final path = (item['path'] as String?) ?? '';
+                              final label = ((item['label'] as String?) ?? '')
+                                      .trim()
+                                      .isNotEmpty
+                                  ? (item['label'] as String).trim()
+                                  : _CodeFilePreviewSheetState._basename(path);
+                              final itemBaseDir =
+                                  ((item['base_dir'] as String?) ?? '').trim();
+                              return Material(
+                                color: p.panel,
+                                borderRadius: BorderRadius.circular(12),
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    Navigator.of(sheetCtx).pop();
+                                    if (!context.mounted) return;
+                                    unawaited(
+                                      openCodeFilePreviewSheet(
+                                        context,
+                                        hostHttpBase: hostHttpBase,
+                                        hostToken: hostToken,
+                                        tlsCertSha256: tlsCertSha256,
+                                        rawPath: path,
+                                        baseDir: itemBaseDir.isNotEmpty
+                                            ? itemBaseDir
+                                            : null,
+                                        onQuoteToChat: onQuoteToChat,
+                                      ),
+                                    );
+                                  },
+                                  child: Container(
+                                    padding: const EdgeInsets.fromLTRB(
+                                        12, 9, 6, 9),
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(color: p.border),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Container(
+                                          width: 34,
+                                          height: 34,
+                                          decoration: BoxDecoration(
+                                            color:
+                                                p.accent.withValues(alpha: 0.14),
+                                            borderRadius:
+                                                BorderRadius.circular(9),
+                                          ),
+                                          child: Icon(
+                                            _favoritePathIcon(path),
+                                            size: 18,
+                                            color: p.accent,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                label,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: p.text,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 2),
+                                              Text(
+                                                path,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontFamily: 'monospace',
+                                                  color: p.muted,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        IconButton(
+                                          key: ValueKey('vh_fav_delete_$path'),
+                                          tooltip: '删除收藏',
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () {
+                                            HapticFeedback.lightImpact();
+                                            unawaited(removeFavoritePath(path));
+                                            if (context.mounted) {
+                                              ScaffoldMessenger.maybeOf(context)
+                                                  ?.showSnackBar(
+                                                SnackBar(
+                                                  content:
+                                                      Text('已删除收藏：$label'),
+                                                  duration: const Duration(
+                                                      milliseconds: 1100),
+                                                ),
+                                              );
+                                            }
+                                          },
+                                          icon: Icon(
+                                            Icons.delete_outline_rounded,
+                                            size: 18,
+                                            color: p.danger,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+    },
+  );
+}
+
+Future<void> showChatPathLongPressSheet(
+  BuildContext context, {
+  required String rawTarget,
+  String? baseDir,
+  VoidCallback? onOpen,
+}) async {
+  if (!_favoritePathsLoaded) {
+    await loadFavoritePaths();
+  }
+  final norm = normalizeFavoritePath(rawTarget, baseDir: baseDir);
+  if (norm.isEmpty || !context.mounted) return;
+  final label = _CodeFilePreviewSheetState._basename(norm);
+  final alreadyFav = isPathFavorited(norm);
+  await showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    builder: (sheetCtx) {
+      final p = VibeTheme.paletteOf(sheetCtx);
+      return SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          child: Material(
+            color: p.panel,
+            borderRadius: BorderRadius.circular(18),
+            clipBehavior: Clip.antiAlias,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: p.border),
+              ),
+              child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(_favoritePathIcon(norm), size: 17, color: p.accent),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      norm,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontFamily: 'monospace',
+                        color: p.muted,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              ListTile(
+                dense: true,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                leading: Icon(
+                  alreadyFav
+                      ? Icons.delete_outline_rounded
+                      : Icons.bookmark_add_rounded,
+                  color: alreadyFav ? p.danger : p.accent,
+                ),
+                title: Text(
+                  alreadyFav ? '移出收藏夹' : '添加到收藏',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: alreadyFav ? p.danger : p.text,
+                  ),
+                ),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(() async {
+                    if (alreadyFav) {
+                      await removeFavoritePath(norm, baseDir: baseDir);
+                    } else {
+                      await addFavoritePath(norm, baseDir: baseDir);
+                    }
+                    if (context.mounted) {
+                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            alreadyFav ? '已从收藏移除：$label' : '已添加到收藏：$label',
+                          ),
+                          duration: const Duration(milliseconds: 1200),
+                        ),
+                      );
+                    }
+                  }());
+                },
+              ),
+              if (onOpen != null)
+                ListTile(
+                  dense: true,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  leading: Icon(Icons.folder_open_rounded, color: p.text),
+                  title: Text(
+                    '打开预览 / 浏览目录',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: p.text,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    onOpen();
+                  },
+                ),
+              ListTile(
+                dense: true,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                leading: Icon(Icons.copy_rounded, color: p.text),
+                title: Text(
+                  '复制路径',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: p.text,
+                  ),
+                ),
+                onTap: () {
+                  Clipboard.setData(ClipboardData(text: norm));
+                  Navigator.of(sheetCtx).pop();
+                  if (context.mounted) {
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                      const SnackBar(
+                        content: Text('已复制路径'),
+                        duration: Duration(milliseconds: 1000),
+                      ),
+                    );
+                  }
+                },
+              ),
+            ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class _CodeFilePreviewSheet extends StatefulWidget {

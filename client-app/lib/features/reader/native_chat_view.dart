@@ -130,6 +130,158 @@ Future<void> _dispatchCodeBlockToTerminal(
   }
 }
 
+final Expando<VoidCallback> _searchFocusListenerExpando =
+    Expando<VoidCallback>('search_focus_listener');
+final Expando<bool> _searchHadFocusExpando =
+    Expando<bool>('search_had_focus');
+
+void _attachSearchFocusAutoCollapse(_NativeChatViewState state) {
+  final prev = _searchFocusListenerExpando[state];
+  if (prev != null) {
+    state._searchFocus.removeListener(prev);
+  }
+  void onFocusChanged() {
+    if (state._searchFocus.hasFocus) {
+      _searchHadFocusExpando[state] = true;
+      return;
+    }
+    if (state._searchOpen && _searchHadFocusExpando[state] == true) {
+      _searchHadFocusExpando[state] = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (state.mounted &&
+            state._searchOpen &&
+            !state._searchFocus.hasFocus) {
+          state._closeSearch();
+        }
+      });
+    }
+  }
+
+  _searchFocusListenerExpando[state] = onFocusChanged;
+  state._searchFocus.addListener(onFocusChanged);
+}
+
+void _detachSearchFocusAutoCollapse(_NativeChatViewState state) {
+  final prev = _searchFocusListenerExpando[state];
+  if (prev != null) {
+    state._searchFocus.removeListener(prev);
+    _searchFocusListenerExpando[state] = null;
+  }
+  _searchHadFocusExpando[state] = null;
+}
+
+void _openFavoritesFromChat(
+  BuildContext context,
+  _NativeChatViewState state, {
+  required String hostHttpBase,
+  required String hostToken,
+  required String tlsCertSha256,
+  String? currentProjectPath,
+}) {
+  unawaited(
+    openFavoritePathsSheet(
+      context,
+      hostHttpBase: hostHttpBase,
+      hostToken: hostToken,
+      tlsCertSha256: tlsCertSha256,
+      currentProjectPath: currentProjectPath,
+      onQuoteToChat: (quote) {
+        if (state.widget.onQuoteToChat != null) {
+          state.widget.onQuoteToChat!(quote);
+        } else if (state.widget.onPullDraftToInput != null) {
+          state.widget.onPullDraftToInput!(quote);
+        } else {
+          Clipboard.setData(ClipboardData(text: quote));
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('已复制引用内容到剪贴板'),
+                duration: Duration(milliseconds: 1200),
+              ),
+            );
+          }
+        }
+      },
+    ),
+  );
+}
+
+Widget _buildChatFloatingButtons(
+  BuildContext context,
+  _NativeChatViewState state,
+  VibePalette p, {
+  required bool showSearchBtn,
+  required bool showFavoritesBtn,
+  required VoidCallback onOpenFavorites,
+}) {
+  if (!showSearchBtn && !showFavoritesBtn) {
+    return const SizedBox.shrink();
+  }
+  return Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (showSearchBtn)
+        Tooltip(
+          message: '搜索会话内容',
+          child: Material(
+            key: const ValueKey('vh_chat_search_fab'),
+            color: p.panel.withValues(alpha: 0.88),
+            shape: const CircleBorder(),
+            elevation: 2,
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: state._toggleSearch,
+              child: Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(color: p.border),
+                ),
+                child: Icon(
+                  Icons.search_rounded,
+                  size: 16,
+                  color: p.muted,
+                ),
+              ),
+            ),
+          ),
+        ),
+      if (showSearchBtn && showFavoritesBtn) const SizedBox(height: 8),
+      if (showFavoritesBtn)
+        ValueListenableBuilder<List<Map<String, dynamic>>>(
+          valueListenable: favoritePathsNotifier,
+          builder: (_, items, __) {
+            return Tooltip(
+              message: '文件夹收藏',
+              child: Material(
+                key: const ValueKey('vh_chat_favorites_fab'),
+                color: p.panel.withValues(alpha: 0.88),
+                shape: const CircleBorder(),
+                elevation: 2,
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: onOpenFavorites,
+                  child: Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Icon(
+                      Icons.folder_open_rounded,
+                      size: 16,
+                      color: items.isNotEmpty ? p.accent : p.muted,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+    ],
+  );
+}
+
 /// Native mobile-style AI conversation reader with:
 /// - Session / conversation switcher (Antigravity / WorkBuddy / Cursor / Claude Code / Codex)
 /// - Remote Model Selector pill & sheet (`vh:select_model:<name>` / `vh:model_menu`)
@@ -199,6 +351,8 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
     _trackedLastBlockSig = _lastBlockSignature(blocks);
     _scrollCtrl.addListener(_onScroll);
     widget.scrollToLatestSignal?.addListener(_onExternalScrollSignal);
+    _attachSearchFocusAutoCollapse(this);
+    unawaited(loadFavoritePaths(force: true));
   }
 
   @override
@@ -220,6 +374,13 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
         newSid != _trackedSessionId) {
       _turnKeys.clear();
       _activeMatchCursor = 0;
+      if (_searchOpen) {
+        _searchOpen = false;
+        _searchQuery = '';
+        _searchCtrl.clear();
+        _searchFocus.unfocus();
+        _searchHadFocusExpando[this] = false;
+      }
       _jumpState.value = const _JumpLatestState(visible: false);
       if (_scrollCtrl.hasClients && _scrollCtrl.offset > 0) {
         _scrollCtrl.jumpTo(0.0);
@@ -278,6 +439,7 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
     if (_searchOpen) {
       _closeSearch();
     } else {
+      _searchHadFocusExpando[this] = false;
       setState(() => _searchOpen = true);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _searchFocus.requestFocus();
@@ -286,6 +448,7 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
   }
 
   void _closeSearch() {
+    _searchHadFocusExpando[this] = false;
     setState(() {
       _searchOpen = false;
       _searchQuery = '';
@@ -464,6 +627,7 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
 
   @override
   void dispose() {
+    _detachSearchFocusAutoCollapse(this);
     _scrollCtrl.removeListener(_onScroll);
     widget.scrollToLatestSignal?.removeListener(_onExternalScrollSignal);
     _scrollCtrl.dispose();
@@ -531,6 +695,7 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
     final activeSession =
         sessions.where((s) => s.id == activeId).firstOrNull ??
             (sessions.isNotEmpty ? sessions.first : null);
+    setActiveChatFavoriteBaseDir(activeSession?.projectPath);
 
     final draftBox = (content != null && content.inputBoxes.isNotEmpty)
         ? content.inputBoxes.first
@@ -739,6 +904,22 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                   color: _searchOpen ? p.accent : null,
                   onTap: blocks.isNotEmpty ? _toggleSearch : null,
                 ),
+                const SizedBox(width: 4),
+                _actionIconBtn(
+                  p: p,
+                  icon: Icons.folder_open_rounded,
+                  tooltip: '文件夹收藏',
+                  onTap: hostHttpBase.isNotEmpty
+                      ? () => _openFavoritesFromChat(
+                            context,
+                            this,
+                            hostHttpBase: hostHttpBase,
+                            hostToken: hostToken,
+                            tlsCertSha256: settings.activeHost.tlsCertSha256,
+                            currentProjectPath: activeSession?.projectPath,
+                          )
+                      : null,
+                ),
               ],
             ),
           ),
@@ -921,14 +1102,24 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
             ),
             child: Row(
               children: [
-                Icon(Icons.search_rounded, size: 16, color: p.accent),
-                const SizedBox(width: 6),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: _closeSearch,
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
+                    child: Icon(Icons.search_rounded, size: 16, color: p.accent),
+                  ),
+                ),
+                const SizedBox(width: 4),
                 Expanded(
                   child: TextField(
                     controller: _searchCtrl,
                     focusNode: _searchFocus,
                     onChanged: (v) => _onSearchQueryChanged(v, blocks),
-                    onSubmitted: (_) => _stepSearchMatch(-1, blocks),
+                    onSubmitted: (_) {
+                      _stepSearchMatch(-1, blocks);
+                      _searchFocus.requestFocus();
+                    },
                     style: TextStyle(fontSize: 12.5, color: p.text),
                     decoration: InputDecoration(
                       isDense: true,
@@ -961,7 +1152,10 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                     borderRadius: BorderRadius.circular(6),
                     onTap: matchedBlockIndices.isEmpty
                         ? null
-                        : () => _stepSearchMatch(-1, blocks),
+                        : () {
+                            _stepSearchMatch(-1, blocks);
+                            _searchFocus.requestFocus();
+                          },
                     child: Padding(
                       padding: const EdgeInsets.all(3),
                       child: Icon(
@@ -975,7 +1169,10 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                     borderRadius: BorderRadius.circular(6),
                     onTap: matchedBlockIndices.isEmpty
                         ? null
-                        : () => _stepSearchMatch(1, blocks),
+                        : () {
+                            _stepSearchMatch(1, blocks);
+                            _searchFocus.requestFocus();
+                          },
                     child: Padding(
                       padding: const EdgeInsets.all(3),
                       child: Icon(
@@ -1008,111 +1205,115 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(color: p.border),
                   ),
-            child: blocks.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Text(
-                        connected
-                            ? (content?.note ??
-                                '点击刷新，直接从本地存储读取 Antigravity / WorkBuddy / Cursor / Claude 完整会话\n（支持 Markdown 富文本渲染、代码块复制、模型切换、思考过程展开）')
-                            : '请先点击顶部栏选择或连接被控端 (Host)',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: p.muted,
-                          fontSize: 13,
-                          height: 1.6,
-                        ),
-                      ),
-                    ),
-                  )
-                : Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      RefreshIndicator(
-                        onRefresh: () =>
-                            ref.read(windowContentProvider.notifier).fetchContent(),
-                        child: ListView.builder(
-                          controller: _scrollCtrl,
-                          reverse: true,
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          padding: EdgeInsets.symmetric(
-                            horizontal: compactHeader ? 6 : 10,
-                            vertical: 8,
-                          ),
-                          itemCount: blocks.length,
-                          itemBuilder: (ctx, revIdx) {
-                            final blockIdx = blocks.length - 1 - revIdx;
-                            final block = blocks[blockIdx];
-                            return ChatTurnCard(
-                              key: _keyForBlock(blockIdx),
-                              block: block,
-                              hostHttpBase: hostHttpBase,
-                              hostToken: hostToken,
-                              highlightQuery:
-                                  _searchOpen ? _searchQuery.trim() : '',
-                              isActiveSearchMatch:
-                                  activeMatchBlockIdx == blockIdx,
-                              onTapFileLink: hostHttpBase.isNotEmpty
-                                  ? (rawTarget) => _openFilePreview(
-                                        context,
-                                        hostHttpBase: hostHttpBase,
-                                        hostToken: hostToken,
-                                        tlsCertSha256:
-                                            settings.activeHost.tlsCertSha256,
-                                        rawTarget: rawTarget,
-                                        baseDir: activeSession?.projectPath,
-                                      )
-                                  : null,
-                              onRunCode: connected
-                                  ? (code) => unawaited(
-                                        _dispatchCodeBlockToTerminal(
-                                          context,
-                                          ref,
-                                          widget,
-                                          code,
-                                          projectPath:
-                                              activeSession?.projectPath,
-                                        ),
-                                      )
-                                  : null,
-                            );
-                          },
-                        ),
-                      ),
-                      if (compactHeader && !_searchOpen)
-                        Positioned(
-                          right: 10,
-                          top: 6,
-                          child: Material(
-                            color: p.panel.withValues(alpha: 0.88),
-                            shape: const CircleBorder(),
-                            elevation: 2,
-                            child: InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: _toggleSearch,
-                              child: Container(
-                                padding: const EdgeInsets.all(7),
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: p.border),
-                                ),
-                                child: Icon(
-                                  Icons.search_rounded,
-                                  size: 16,
-                                  color: p.muted,
-                                ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: () {
+                    if (_searchOpen) {
+                      _closeSearch();
+                    }
+                  },
+                  child: blocks.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Text(
+                              connected
+                                  ? (content?.note ??
+                                      '点击刷新，直接从本地存储读取 Antigravity / WorkBuddy / Cursor / Claude 完整会话\n（支持 Markdown 富文本渲染、代码块复制、模型切换、思考过程展开）')
+                                  : '请先点击顶部栏选择或连接被控端 (Host)',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: p.muted,
+                                fontSize: 13,
+                                height: 1.6,
                               ),
                             ),
                           ),
+                        )
+                      : RefreshIndicator(
+                          onRefresh: () => ref
+                              .read(windowContentProvider.notifier)
+                              .fetchContent(),
+                          child: ListView.builder(
+                            controller: _scrollCtrl,
+                            reverse: true,
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compactHeader ? 6 : 10,
+                              vertical: 8,
+                            ),
+                            itemCount: blocks.length,
+                            itemBuilder: (ctx, revIdx) {
+                              final blockIdx = blocks.length - 1 - revIdx;
+                              final block = blocks[blockIdx];
+                              return ChatTurnCard(
+                                key: _keyForBlock(blockIdx),
+                                block: block,
+                                hostHttpBase: hostHttpBase,
+                                hostToken: hostToken,
+                                highlightQuery:
+                                    _searchOpen ? _searchQuery.trim() : '',
+                                isActiveSearchMatch:
+                                    activeMatchBlockIdx == blockIdx,
+                                onTapFileLink: hostHttpBase.isNotEmpty
+                                    ? (rawTarget) => _openFilePreview(
+                                          context,
+                                          hostHttpBase: hostHttpBase,
+                                          hostToken: hostToken,
+                                          tlsCertSha256:
+                                              settings.activeHost.tlsCertSha256,
+                                          rawTarget: rawTarget,
+                                          baseDir: activeSession?.projectPath,
+                                        )
+                                    : null,
+                                onRunCode: connected
+                                    ? (code) => unawaited(
+                                          _dispatchCodeBlockToTerminal(
+                                            context,
+                                            ref,
+                                            widget,
+                                            code,
+                                            projectPath:
+                                                activeSession?.projectPath,
+                                          ),
+                                        )
+                                    : null,
+                              );
+                            },
+                          ),
                         ),
-                      Positioned(
-                        right: 12,
-                        bottom: 10,
-                        child: _buildJumpToLatestButton(p),
+                ),
+                if (compactHeader)
+                  Positioned(
+                    right: 10,
+                    top: 6,
+                    child: _buildChatFloatingButtons(
+                      context,
+                      this,
+                      p,
+                      showSearchBtn: !_searchOpen && blocks.isNotEmpty,
+                      showFavoritesBtn: hostHttpBase.isNotEmpty,
+                      onOpenFavorites: () => _openFavoritesFromChat(
+                        context,
+                        this,
+                        hostHttpBase: hostHttpBase,
+                        hostToken: hostToken,
+                        tlsCertSha256: settings.activeHost.tlsCertSha256,
+                        currentProjectPath: activeSession?.projectPath,
                       ),
-                    ],
+                    ),
                   ),
+                if (blocks.isNotEmpty)
+                  Positioned(
+                    right: 12,
+                    bottom: 10,
+                    child: _buildJumpToLatestButton(p),
+                  ),
+              ],
+            ),
           ),
         ),
 

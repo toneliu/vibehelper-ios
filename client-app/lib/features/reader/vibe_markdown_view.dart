@@ -6,6 +6,78 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme.dart';
+import 'code_file_preview_sheet.dart';
+
+final Expando<Map<String, dynamic>> _mdPathLongPressExpando =
+    Expando<Map<String, dynamic>>('md_path_long_press');
+
+void _cancelMdPathLongPress(_VibeMarkdownViewState state) {
+  final st = _mdPathLongPressExpando[state];
+  if (st == null) return;
+  final timer = st['timer'];
+  if (timer is Timer) {
+    timer.cancel();
+  }
+  st['timer'] = null;
+  st['downPos'] = null;
+}
+
+TapGestureRecognizer _newFileLinkRecognizer(
+  _VibeMarkdownViewState state,
+  String rawTarget,
+  VoidCallback onTap,
+) {
+  var st = _mdPathLongPressExpando[state];
+  if (st == null) {
+    st = <String, dynamic>{};
+    _mdPathLongPressExpando[state] = st;
+  }
+  final rec = state._newTapRecognizer(() {});
+  rec.onTap = () {
+    final cur = _mdPathLongPressExpando[state];
+    if (cur?['handled'] == true) {
+      cur!['handled'] = false;
+      return;
+    }
+    _cancelMdPathLongPress(state);
+    onTap();
+  };
+  rec.onTapDown = (TapDownDetails d) {
+    _cancelMdPathLongPress(state);
+    final cur = _mdPathLongPressExpando[state]!;
+    cur['handled'] = false;
+    cur['downPos'] = d.globalPosition;
+    // TapGestureRecognizer triggers onTapDown after kPressTimeout (~100ms),
+    // so a 320ms timer completes at ~420ms (before SelectionArea's 500ms).
+    cur['timer'] = Timer(const Duration(milliseconds: 320), () {
+      if (!state.mounted) return;
+      cur['handled'] = true;
+      cur['timer'] = null;
+      HapticFeedback.mediumImpact();
+      FocusManager.instance.primaryFocus?.unfocus();
+      unawaited(
+        showChatPathLongPressSheet(
+          state.context,
+          rawTarget: rawTarget,
+          onOpen: onTap,
+        ),
+      );
+    });
+  };
+  rec.onTapUp = (_) => _cancelMdPathLongPress(state);
+  rec.onTapCancel = () => _cancelMdPathLongPress(state);
+  rec.onSecondaryTap = () {
+    if (!state.mounted) return;
+    unawaited(
+      showChatPathLongPressSheet(
+        state.context,
+        rawTarget: rawTarget,
+        onOpen: onTap,
+      ),
+    );
+  };
+  return rec;
+}
 
 /// Zero-dependency rich Markdown renderer supporting Light & Dark themes:
 /// - Headings (`#`..`######`)
@@ -95,6 +167,7 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
   final List<TapGestureRecognizer> _recognizers = [];
 
   void _disposeRecognizers() {
+    _cancelMdPathLongPress(this);
     for (final r in _recognizers) {
       r.dispose();
     }
@@ -311,10 +384,21 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
       selectionColor:
           p.isDark ? const Color(0x7538BDF8) : const Color(0x612563EB),
       cursorColor: p.accent,
-      child: SelectionArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: widgets,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerMove: (e) {
+          final pos = _mdPathLongPressExpando[this]?['downPos'] as Offset?;
+          if (pos != null && (e.position - pos).distance > 14.0) {
+            _cancelMdPathLongPress(this);
+          }
+        },
+        onPointerUp: (_) => _cancelMdPathLongPress(this),
+        onPointerCancel: (_) => _cancelMdPathLongPress(this),
+        child: SelectionArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: widgets,
+          ),
         ),
       ),
     );
@@ -765,8 +849,9 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
           decoration: isFile ? TextDecoration.underline : null,
           decorationColor: isFile ? p.accent.withValues(alpha: 0.7) : null,
         );
-        final rec =
-            isFile ? _newTapRecognizer(() => widget.onTapFileLink!(code)) : null;
+        final rec = isFile
+            ? _newFileLinkRecognizer(this, code, () => widget.onTapFileLink!(code))
+            : null;
         spans.addAll(_highlightText(' $code ', codeStyle, p, recognizer: rec));
       } else if ((token.startsWith('**') && token.endsWith('**')) ||
           (token.startsWith('__') && token.endsWith('__'))) {
@@ -807,7 +892,8 @@ class _VibeMarkdownViewState extends State<VibeMarkdownView> {
         TapGestureRecognizer? rec;
         if (_isFileLinkUrl(url)) {
           if (widget.onTapFileLink != null) {
-            rec = _newTapRecognizer(() => widget.onTapFileLink!(url));
+            rec = _newFileLinkRecognizer(
+                this, url, () => widget.onTapFileLink!(url));
           }
         } else if (_isExternalUrl(url)) {
           rec = _newTapRecognizer(() {

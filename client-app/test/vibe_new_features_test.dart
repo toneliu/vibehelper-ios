@@ -1318,4 +1318,245 @@ void main() {
       },
     );
   });
+
+  group('Chat folder favorites & search auto-collapse', () {
+    testWidgets(
+      'long-pressing path adds to favorites, opens from folder button below search, and deletes cleanly',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+        HttpServer? server;
+        final listedPaths = <String>[];
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            if (req.uri.path == '/api/files/preview') {
+              final reqPath = req.uri.queryParameters['path'] ?? '';
+              listedPaths.add(reqPath);
+              req.response.statusCode = 200;
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'ok': true,
+                  'data': {
+                    'is_dir': true,
+                    'path': '/tmp/fav_dir',
+                    'name': 'fav_dir',
+                    'parent': '/tmp',
+                    'truncated': false,
+                    'entries': [
+                      {
+                        'name': 'demo.txt',
+                        'path': '/tmp/fav_dir/demo.txt',
+                        'is_dir': false,
+                        'kind': 'code',
+                        'size_bytes': 42,
+                      },
+                    ],
+                  },
+                }),
+              );
+              await req.response.close();
+              return;
+            }
+            req.response.statusCode = 404;
+            await req.response.close();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await server?.close(force: true);
+          });
+        });
+
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          'vh_ws_url': 'ws://127.0.0.1:${server!.port}/ws',
+          'vh_token': 'tok',
+        });
+        await tester.runAsync(() => loadFavoritePaths(force: true));
+
+        final contentState = WindowContentState(
+          content: const WindowContentMessage(
+            activeSessionId: 's1',
+            sessions: [
+              AgentSessionItem(
+                id: 's1',
+                title: 'FavTest',
+                projectPath: '/tmp/workspace',
+              ),
+            ],
+            dialogBlocks: [
+              DialogBlockItem(
+                role: 'assistant',
+                text: '`/tmp/fav_dir`',
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: Scaffold(
+                body: NativeChatView(
+                  contentState: contentState,
+                  connected: true,
+                  compactHeader: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final searchFab = find.byKey(const ValueKey('vh_chat_search_fab'));
+        final favFab = find.byKey(const ValueKey('vh_chat_favorites_fab'));
+        expect(searchFab, findsOneWidget);
+        expect(favFab, findsOneWidget);
+        expect(
+          tester.getTopLeft(favFab).dy,
+          greaterThan(tester.getTopLeft(searchFab).dy),
+        );
+
+        // Long-press inline path token in chat -> opens favorite action sheet
+        final pathFinder =
+            find.textContaining('/tmp/fav_dir', findRichText: true).first;
+        final gesture = await tester.startGesture(tester.getCenter(pathFinder));
+        await tester.pump(const Duration(milliseconds: 500));
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        expect(find.text('添加到收藏'), findsOneWidget);
+        await tester.tap(find.text('添加到收藏'));
+        await tester.pumpAndSettle();
+
+        expect(
+          favoritePathsNotifier.value.map((e) => e['path']),
+          contains('/tmp/fav_dir'),
+        );
+
+        // Open favorites sheet from floating button below search
+        await tester.tap(favFab);
+        await tester.pumpAndSettle();
+        expect(find.text('收藏夹'), findsOneWidget);
+        expect(find.text('fav_dir'), findsOneWidget);
+
+        // Tap saved folder -> opens CodeFilePreviewSheet directory browser
+        await tester.tap(find.text('fav_dir'));
+        await tester.pump();
+        for (int i = 0; i < 60 && find.text('demo.txt').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+        expect(listedPaths, contains('/tmp/fav_dir'));
+        expect(find.text('demo.txt'), findsOneWidget);
+
+        // Close preview sheet -> re-open favorites and delete item
+        await tester.tap(find.byIcon(Icons.close_rounded).last);
+        await tester.pumpAndSettle();
+
+        await tester.tap(favFab);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('vh_fav_delete_/tmp/fav_dir')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(favoritePathsNotifier.value, isEmpty);
+        expect(find.text('暂无收藏的路径'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'search bar auto-collapses back to search button on blank tap and session change',
+      (tester) async {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          'vh_ws_url': 'ws://127.0.0.1:8765/ws',
+          'vh_token': 'tok',
+        });
+        await tester.runAsync(() => loadFavoritePaths(force: true));
+
+        WindowContentState makeState(String sid) => WindowContentState(
+              content: WindowContentMessage(
+                activeSessionId: sid,
+                sessions: [
+                  AgentSessionItem(id: sid, title: 'Session $sid'),
+                ],
+                dialogBlocks: const [
+                  DialogBlockItem(
+                    role: 'assistant',
+                    text: 'First turn alpha',
+                  ),
+                  DialogBlockItem(
+                    role: 'user',
+                    text: 'Second turn beta',
+                  ),
+                ],
+              ),
+            );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: Scaffold(
+                body: NativeChatView(
+                  contentState: makeState('s1'),
+                  connected: true,
+                  compactHeader: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final searchFab = find.byKey(const ValueKey('vh_chat_search_fab'));
+        expect(searchFab, findsOneWidget);
+        await tester.tap(searchFab);
+        await tester.pumpAndSettle();
+
+        expect(searchFab, findsNothing);
+        expect(find.text('搜索当前会话内容...'), findsOneWidget);
+
+        await tester.enterText(find.byType(TextField), 'alpha');
+        await tester.pumpAndSettle();
+
+        // Tap blank area inside chat stream -> search bar collapses back to FAB
+        final listRect = tester.getRect(find.byType(ListView));
+        await tester.tapAt(Offset(listRect.left + 20, listRect.bottom - 20));
+        await tester.pumpAndSettle();
+
+        expect(find.text('搜索当前会话内容...'), findsNothing);
+        expect(searchFab, findsOneWidget);
+
+        // Open search again and switch session -> search bar auto-collapses
+        await tester.tap(searchFab);
+        await tester.pumpAndSettle();
+        expect(find.text('搜索当前会话内容...'), findsOneWidget);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: Scaffold(
+                body: NativeChatView(
+                  contentState: makeState('s2'),
+                  connected: true,
+                  compactHeader: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('搜索当前会话内容...'), findsNothing);
+        expect(searchFab, findsOneWidget);
+      },
+    );
+  });
 }
