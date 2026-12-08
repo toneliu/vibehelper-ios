@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
+import '../miniapps/miniapp_runtime_controller.dart';
 import '../reader/code_file_preview_sheet.dart';
 import '../reader/code_highlighter.dart';
 import '../reader/vibe_markdown_view.dart';
@@ -502,6 +503,18 @@ class _RemoteFilesPageState extends State<RemoteFilesPage> {
                           ),
                           onPressed: () =>
                               setDialogState(() => renderMd = !renderMd),
+                        ),
+                      if ((ext == 'html' || ext == 'htm') &&
+                          globalOpenStaticMiniAppHandler != null)
+                        IconButton(
+                          tooltip: '作为小程序运行',
+                          icon: Icon(Icons.apps_rounded, size: 19, color: p.accent),
+                          onPressed: () {
+                            final handler = globalOpenStaticMiniAppHandler;
+                            if (handler == null) return;
+                            Navigator.of(ctx).pop();
+                            unawaited(handler(realPath, name: name, pin: false));
+                          },
                         ),
                       if (canEdit)
                         IconButton(

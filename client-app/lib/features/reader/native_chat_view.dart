@@ -9,6 +9,7 @@ import '../../core/app_settings.dart';
 import '../../core/theme.dart';
 import '../../protocol/messages.dart';
 import '../connection/connection_controller.dart';
+import '../miniapps/miniapp_runtime_controller.dart';
 import '../terminal/terminal_helpers.dart';
 import '../windows/window_controller.dart';
 import 'chat_sheets.dart';
@@ -213,8 +214,11 @@ Widget _buildChatFloatingButtons(
   required bool showSearchBtn,
   required bool showFavoritesBtn,
   required VoidCallback onOpenFavorites,
+  bool showMiniAppsBtn = false,
+  int runningMiniAppsCount = 0,
+  VoidCallback? onOpenMiniApps,
 }) {
-  if (!showSearchBtn && !showFavoritesBtn) {
+  if (!showSearchBtn && !showFavoritesBtn && !showMiniAppsBtn) {
     return const SizedBox.shrink();
   }
   return Column(
@@ -278,6 +282,55 @@ Widget _buildChatFloatingButtons(
             );
           },
         ),
+      if (showMiniAppsBtn && (showSearchBtn || showFavoritesBtn))
+        const SizedBox(height: 8),
+      if (showMiniAppsBtn)
+        Tooltip(
+          message: '小程序与网页',
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Material(
+                key: const ValueKey('vh_chat_miniapps_fab'),
+                color: p.panel.withValues(alpha: 0.88),
+                shape: const CircleBorder(),
+                elevation: 2,
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: onOpenMiniApps,
+                  child: Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: p.border),
+                    ),
+                    child: Icon(
+                      Icons.apps_rounded,
+                      size: 16,
+                      color: runningMiniAppsCount > 0 ? p.accent : p.muted,
+                    ),
+                  ),
+                ),
+              ),
+              if (runningMiniAppsCount > 0)
+                Positioned(
+                  right: -1,
+                  top: -1,
+                  child: IgnorePointer(
+                    child: Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: p.success,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: p.bg, width: 1.5),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
     ],
   );
 }
@@ -296,6 +349,7 @@ class NativeChatView extends ConsumerStatefulWidget {
     required this.connected,
     this.onPullDraftToInput,
     this.onQuoteToChat,
+    this.onOpenMiniApps,
     this.compactHeader = false,
     this.scrollToLatestSignal,
   });
@@ -304,6 +358,7 @@ class NativeChatView extends ConsumerStatefulWidget {
   final bool connected;
   final ValueChanged<String>? onPullDraftToInput;
   final ValueChanged<String>? onQuoteToChat;
+  final VoidCallback? onOpenMiniApps;
 
   /// When `true` (e.g. inside MobileVibePage), hides the top session/model bar
   /// and guidance chips because sessions live in the Drawer and actions live in `+`.
@@ -1309,6 +1364,11 @@ class _NativeChatViewState extends ConsumerState<NativeChatView> {
                         tlsCertSha256: settings.activeHost.tlsCertSha256,
                         currentProjectPath: activeSession?.projectPath,
                       ),
+                      showMiniAppsBtn: widget.onOpenMiniApps != null,
+                      runningMiniAppsCount: ref.watch(
+                        miniAppRuntimeProvider.select((r) => r.instances.length),
+                      ),
+                      onOpenMiniApps: widget.onOpenMiniApps,
                     ),
                   ),
                 if (blocks.isNotEmpty)

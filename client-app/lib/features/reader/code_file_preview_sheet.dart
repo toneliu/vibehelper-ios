@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
+import '../miniapps/miniapp_runtime_controller.dart';
 import 'code_highlighter.dart';
 import 'media_attachments.dart';
 import 'vibe_markdown_view.dart';
@@ -837,6 +838,29 @@ Widget _buildDirHeaderActions(
                 },
               ),
               const SizedBox(width: 8),
+              if (globalOpenStaticMiniAppHandler != null) ...[
+                OutlinedButton.icon(
+                  onPressed: () {
+                    final handler = globalOpenStaticMiniAppHandler;
+                    if (handler == null) return;
+                    final label = _CodeFilePreviewSheetState._basename(cwd);
+                    Navigator.of(context).pop();
+                    unawaited(handler(cwd, name: label, pin: false));
+                  },
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    side: BorderSide(color: p.accent.withValues(alpha: 0.5)),
+                  ),
+                  icon: Icon(Icons.apps_rounded, size: 14, color: p.accent),
+                  label: Text(
+                    '小程序运行',
+                    style: TextStyle(fontSize: 12, color: p.accent),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
               FilledButton.icon(
                 onPressed: state._quoteToChat,
                 style: FilledButton.styleFrom(
@@ -2783,6 +2807,35 @@ class _CodeFilePreviewSheetState extends State<_CodeFilePreviewSheet> {
                     ),
                     label: Text(
                       showMd ? '查看源码' : '渲染预览',
+                      style: TextStyle(fontSize: 12, color: p.accent),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                if ((ext == 'html' || ext == 'htm') &&
+                    globalOpenStaticMiniAppHandler != null) ...[
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final handler = globalOpenStaticMiniAppHandler;
+                      if (handler == null) return;
+                      final targetPath = _resolvedPath.isNotEmpty
+                          ? _resolvedPath
+                          : widget.filePath;
+                      final label = _fileName.isNotEmpty
+                          ? _fileName
+                          : _basename(targetPath);
+                      Navigator.of(context).pop();
+                      unawaited(handler(targetPath, name: label, pin: false));
+                    },
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      side: BorderSide(color: p.accent.withValues(alpha: 0.5)),
+                    ),
+                    icon: Icon(Icons.apps_rounded, size: 14, color: p.accent),
+                    label: Text(
+                      '小程序运行',
                       style: TextStyle(fontSize: 12, color: p.accent),
                     ),
                   ),

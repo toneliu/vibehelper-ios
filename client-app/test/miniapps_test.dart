@@ -1,0 +1,348 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:vibehelper_client/features/miniapps/miniapp_models.dart';
+import 'package:vibehelper_client/features/miniapps/miniapp_runtime_controller.dart';
+import 'package:vibehelper_client/features/reader/native_chat_view.dart';
+import 'package:vibehelper_client/features/reader/window_content_controller.dart';
+import 'package:vibehelper_client/protocol/messages.dart';
+
+class _FakeWebHandle implements MiniAppWebHandle {
+  _FakeWebHandle(this.events);
+
+  final MiniAppWebDelegateEvents events;
+  final List<Uri> loadedUris = [];
+  final List<String> executedJs = [];
+  bool canGoBackValue = false;
+  bool disposed = false;
+
+  @override
+  Future<void> loadRequest(Uri uri) async {
+    loadedUris.add(uri);
+  }
+
+  @override
+  Future<void> reload() async {}
+
+  @override
+  Future<bool> canGoBack() async => canGoBackValue;
+
+  @override
+  Future<bool> canGoForward() async => false;
+
+  @override
+  Future<void> goBack() async {}
+
+  @override
+  Future<void> goForward() async {}
+
+  @override
+  Future<String?> getTitle() async => 'Fake Title';
+
+  @override
+  Future<void> runJavaScript(String script) async {
+    executedJs.add(script);
+  }
+
+  @override
+  Widget buildView(Key key) => SizedBox.shrink(key: key);
+
+  @override
+  void dispose() {
+    disposed = true;
+  }
+}
+
+void main() {
+  test('parseQuickLaunchInput parses ports, loopback URLs, and web URLs', () {
+    final p1 = parseQuickLaunchInput('5173');
+    expect(p1?.kind, MiniAppKind.port);
+    expect(p1?.port, 5173);
+    expect(p1?.subpath, '/');
+
+    final p2 = parseQuickLaunchInput(':8000/docs');
+    expect(p2?.kind, MiniAppKind.port);
+    expect(p2?.port, 8000);
+    expect(p2?.subpath, '/docs');
+
+    final p3 = parseQuickLaunchInput('http://127.0.0.1:3001/app?tab=1');
+    expect(p3?.kind, MiniAppKind.port);
+    expect(p3?.port, 3001);
+    expect(p3?.subpath, '/app?tab=1');
+
+    final p4 = parseQuickLaunchInput('localhost:9000');
+    expect(p4?.kind, MiniAppKind.port);
+    expect(p4?.port, 9000);
+
+    final w1 = parseQuickLaunchInput('https://example.com/guide');
+    expect(w1?.kind, MiniAppKind.url);
+    expect(w1?.url, 'https://example.com/guide');
+    expect(w1?.effectiveBridgeEnabled, isFalse);
+  });
+
+  test('buildMiniAppLaunchUri never leaks vh_token to external URLs', () {
+    const base = 'https://host.example:8765';
+    const token = 'secret-tok-123';
+
+    const portApp = MiniAppEntry(
+      id: 'app-port',
+      name: 'Vite',
+      kind: MiniAppKind.port,
+      port: 5173,
+      subpath: '/home',
+    );
+    final portUri = buildMiniAppLaunchUri(
+      portApp,
+      hostHttpBase: base,
+      hostToken: token,
+    );
+    expect(portUri.toString(), 'https://host.example:8765/api/dev-proxy/5173/home?vh_token=secret-tok-123');
+
+    const staticApp = MiniAppEntry(
+      id: 'auto:clock',
+      name: 'Clock',
+      kind: MiniAppKind.staticApp,
+      path: '/tmp/clock',
+    );
+    final staticUri = buildMiniAppLaunchUri(
+      staticApp,
+      hostHttpBase: base,
+      hostToken: token,
+    );
+    expect(
+      staticUri.toString(),
+      'https://host.example:8765/api/miniapps/static/auto%3Aclock/?vh_token=secret-tok-123',
+    );
+
+    const webApp = MiniAppEntry(
+      id: 'app-url',
+      name: 'Docs',
+      kind: MiniAppKind.url,
+      url: 'https://flutter.dev/docs',
+    );
+    final webUri = buildMiniAppLaunchUri(
+      webApp,
+      hostHttpBase: base,
+      hostToken: token,
+    );
+    expect(webUri.toString(), 'https://flutter.dev/docs');
+    expect(webUri.toString(), isNot(contains('secret-tok-123')));
+  });
+
+  test('resolveLoopbackRedirectUri rewrites 127.0.0.1/localhost to Host proxy', () {
+    final redir = resolveLoopbackRedirectUri(
+      'http://127.0.0.1:8000/v1/health?ok=1',
+      hostHttpBase: 'http://192.168.1.10:8765',
+      hostToken: 'tok',
+    );
+    expect(
+      redir.toString(),
+      'http://192.168.1.10:8765/api/dev-proxy/8000/v1/health?ok=1&vh_token=tok',
+    );
+
+    final ext = resolveLoopbackRedirectUri(
+      'https://github.com/',
+      hostHttpBase: 'http://192.168.1.10:8765',
+      hostToken: 'tok',
+    );
+    expect(ext, isNull);
+  });
+
+  test('isTrustedMiniAppBridgeUrl isolates Bridge strictly to trusted Host routes', () {
+    const base = 'https://192.168.1.20:8765';
+    const portApp = MiniAppEntry(
+      id: 'p1',
+      name: 'Port',
+      kind: MiniAppKind.port,
+      port: 5173,
+      bridgeEnabled: true,
+    );
+    const staticApp = MiniAppEntry(
+      id: 's1',
+      name: 'Static',
+      kind: MiniAppKind.staticApp,
+      path: '/tmp/app',
+      bridgeEnabled: true,
+    );
+    const extApp = MiniAppEntry(
+      id: 'u1',
+      name: 'Ext',
+      kind: MiniAppKind.url,
+      url: 'https://192.168.1.20:8765/api/dev-proxy/5173/',
+      bridgeEnabled: true,
+    );
+
+    expect(
+      isTrustedMiniAppBridgeUrl(
+        'https://192.168.1.20:8765/api/dev-proxy/5173/index.html',
+        hostHttpBase: base,
+        app: portApp,
+      ),
+      isTrue,
+    );
+    expect(
+      isTrustedMiniAppBridgeUrl(
+        'https://192.168.1.20:8765/api/miniapps/static/s1/',
+        hostHttpBase: base,
+        app: staticApp,
+      ),
+      isTrue,
+    );
+    // Wrong origin/path/kind must be rejected
+    expect(
+      isTrustedMiniAppBridgeUrl(
+        'https://evil.example/api/dev-proxy/5173/',
+        hostHttpBase: base,
+        app: portApp,
+      ),
+      isFalse,
+    );
+    expect(
+      isTrustedMiniAppBridgeUrl(
+        'https://192.168.1.20:8765/api/host/info',
+        hostHttpBase: base,
+        app: portApp,
+      ),
+      isFalse,
+    );
+    expect(
+      isTrustedMiniAppBridgeUrl(
+        'https://192.168.1.20:8765/api/dev-proxy/5173/',
+        hostHttpBase: base,
+        app: extApp,
+      ),
+      isFalse,
+    );
+  });
+
+  test('MiniAppRuntimeController enforces LRU keep-alive=3 and Bridge permissions', () async {
+    final handles = <String, _FakeWebHandle>{};
+    var seq = 0;
+    final ctrl = MiniAppRuntimeController(
+      webFactory: (events) {
+        final h = _FakeWebHandle(events);
+        handles['h${++seq}'] = h;
+        return h;
+      },
+    );
+
+    final sentToAi = <String>[];
+    var denyNextPermission = true;
+    ctrl.attachCallbacks(
+      BridgeHostCallbacks(
+        readHostHttpBase: () => 'http://192.168.1.10:8765',
+        readHostToken: () => 'tok',
+        readTlsCertSha256: () => '',
+        onToast: (_, {bool isError = false}) {},
+        onSendToAi: (text, {bool autoEnter = false}) async {
+          sentToAi.add(text);
+          return true;
+        },
+        confirmSensitivePermission: (_, __, ___) async => !denyNextPermission,
+      ),
+    );
+
+    MiniAppEntry portApp(int port) => MiniAppEntry(
+          id: 'app-$port',
+          name: 'Port $port',
+          kind: MiniAppKind.port,
+          port: port,
+        );
+
+    await ctrl.openApp(portApp(3001), hostHttpBase: 'http://192.168.1.10:8765', hostToken: 'tok');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await ctrl.openApp(portApp(3002), hostHttpBase: 'http://192.168.1.10:8765', hostToken: 'tok');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    await ctrl.openApp(portApp(3003), hostHttpBase: 'http://192.168.1.10:8765', hostToken: 'tok');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+
+    // Touch 3001 so 3002 becomes LRU victim
+    ctrl.restoreApp('app-3001');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+
+    await ctrl.openApp(portApp(3004), hostHttpBase: 'http://192.168.1.10:8765', hostToken: 'tok');
+    expect(ctrl.instances.map((e) => e.entry.id).toList(), ['app-3001', 'app-3003', 'app-3004']);
+    expect(ctrl.activeAppId, 'app-3004');
+    expect(handles['h2']?.disposed, isTrue);
+
+    // Bridge checks: denied first, then allowed on approval
+    final inst4 = ctrl.activeInstance!;
+    final fake4 = inst4.web as _FakeWebHandle;
+    await ctrl.handleBridgeMessageForTest(
+      inst4,
+      jsonEncode({'id': 'r1', 'method': 'sendToAi', 'params': {'text': 'fix bug'}}),
+    );
+    expect(sentToAi, isEmpty);
+    expect(fake4.executedJs.last, contains('User denied permission'));
+
+    denyNextPermission = false;
+    await ctrl.handleBridgeMessageForTest(
+      inst4,
+      jsonEncode({'id': 'r2', 'method': 'sendToAi', 'params': {'text': 'fix bug'}}),
+    );
+    expect(sentToAi, ['fix bug']);
+    expect(fake4.executedJs.last, contains('"sent":true'));
+
+    // Untrusted external navigation blocks Bridge completely
+    inst4.currentUrl = 'https://evil.example/phish';
+    await ctrl.handleBridgeMessageForTest(
+      inst4,
+      jsonEncode({'id': 'r3', 'method': 'getInfo', 'params': {}}),
+    );
+    expect(fake4.executedJs.last, contains('Untrusted origin'));
+
+    // Minimize keeps instances alive, close removes active
+    ctrl.minimizeActive();
+    expect(ctrl.activeAppId, isNull);
+    expect(ctrl.instances.length, 3);
+    ctrl.closeApp('app-3004');
+    expect(ctrl.instances.map((e) => e.entry.id).toList(), ['app-3001', 'app-3003']);
+  });
+
+  testWidgets('NativeChatView renders vh_chat_miniapps_fab below vh_chat_favorites_fab',
+      (tester) async {
+    var tappedMiniApps = false;
+    const contentState = WindowContentState(
+      content: WindowContentMessage(
+        activeSessionId: 's1',
+        sessions: [
+          AgentSessionItem(id: 's1', title: 'MiniAppChat', projectPath: '/tmp/ws'),
+        ],
+        dialogBlocks: [
+          DialogBlockItem(role: 'assistant', text: 'hello world'),
+        ],
+      ),
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: Scaffold(
+            body: NativeChatView(
+              contentState: contentState,
+              connected: true,
+              compactHeader: true,
+              onOpenMiniApps: () => tappedMiniApps = true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final favFab = find.byKey(const ValueKey('vh_chat_favorites_fab'));
+    final miniFab = find.byKey(const ValueKey('vh_chat_miniapps_fab'));
+    expect(favFab, findsOneWidget);
+    expect(miniFab, findsOneWidget);
+    expect(
+      tester.getTopLeft(miniFab).dy,
+      greaterThan(tester.getTopLeft(favFab).dy),
+    );
+
+    await tester.tap(miniFab);
+    await tester.pump();
+    expect(tappedMiniApps, isTrue);
+  });
+}

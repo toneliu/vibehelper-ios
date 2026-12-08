@@ -444,6 +444,9 @@ class DevPortsCard extends StatefulWidget {
     this.tlsCertSha256 = '',
     required this.connected,
     required this.palette,
+    this.onOpenInAppWebView,
+    this.onOpenMiniAppLauncher,
+    this.onPinMiniApp,
   });
 
   final String? hostHttpBase;
@@ -451,6 +454,10 @@ class DevPortsCard extends StatefulWidget {
   final String tlsCertSha256;
   final bool connected;
   final VibePalette palette;
+  final void Function(int port, {String subpath, String? label})?
+      onOpenInAppWebView;
+  final VoidCallback? onOpenMiniAppLauncher;
+  final Future<void> Function(DevPortEntry entry)? onPinMiniApp;
 
   @override
   State<DevPortsCard> createState() => _DevPortsCardState();
@@ -525,6 +532,8 @@ class _DevPortsCardState extends State<DevPortsCard> {
         tlsCertSha256: widget.tlsCertSha256,
         palette: widget.palette,
         initialPorts: _ports,
+        onOpenInAppWebView: widget.onOpenInAppWebView,
+        onPinMiniApp: widget.onPinMiniApp,
       ),
     );
   }
@@ -558,6 +567,19 @@ class _DevPortsCardState extends State<DevPortsCard> {
                   ),
                 ),
               ),
+              if (widget.onOpenMiniAppLauncher != null)
+                TextButton.icon(
+                  onPressed: widget.onOpenMiniAppLauncher,
+                  icon: Icon(Icons.apps_rounded, size: 15, color: p.accent),
+                  label: Text(
+                    '小程序',
+                    style: TextStyle(fontSize: 11.5, color: p.accent),
+                  ),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                ),
               IconButton(
                 visualDensity: VisualDensity.compact,
                 tooltip: '刷新端口',
@@ -616,6 +638,18 @@ class _DevPortsCardState extends State<DevPortsCard> {
                       backgroundColor: p.panelAlt,
                       side: BorderSide(color: p.border),
                       onPressed: () {
+                        final openInApp = widget.onOpenInAppWebView;
+                        if (openInApp != null) {
+                          final label = entry.processName.isNotEmpty
+                              ? '${entry.processName} :${entry.port}'
+                              : '端口 :${entry.port}';
+                          openInApp(
+                            entry.port,
+                            subpath: entry.previewPath,
+                            label: label,
+                          );
+                          return;
+                        }
                         final uri = buildDevProxyPreviewUri(
                           hostHttpBase: widget.hostHttpBase,
                           hostToken: widget.hostToken,
@@ -666,6 +700,8 @@ Future<void> showDevPortsSheet({
   String tlsCertSha256 = '',
   required VibePalette palette,
   List<DevPortEntry>? initialPorts,
+  void Function(int port, {String subpath, String? label})? onOpenInAppWebView,
+  Future<void> Function(DevPortEntry entry)? onPinMiniApp,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -680,6 +716,8 @@ Future<void> showDevPortsSheet({
       tlsCertSha256: tlsCertSha256,
       palette: palette,
       initialPorts: initialPorts,
+      onOpenInAppWebView: onOpenInAppWebView,
+      onPinMiniApp: onPinMiniApp,
     ),
   );
 }
@@ -691,6 +729,8 @@ class _DevPortsSheet extends StatefulWidget {
     required this.tlsCertSha256,
     required this.palette,
     this.initialPorts,
+    this.onOpenInAppWebView,
+    this.onPinMiniApp,
   });
 
   final String hostHttpBase;
@@ -698,6 +738,9 @@ class _DevPortsSheet extends StatefulWidget {
   final String tlsCertSha256;
   final VibePalette palette;
   final List<DevPortEntry>? initialPorts;
+  final void Function(int port, {String subpath, String? label})?
+      onOpenInAppWebView;
+  final Future<void> Function(DevPortEntry entry)? onPinMiniApp;
 
   @override
   State<_DevPortsSheet> createState() => _DevPortsSheetState();
@@ -1204,6 +1247,24 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                           Expanded(
                             child: FilledButton.tonalIcon(
                               onPressed: () {
+                                final portNum =
+                                    int.tryParse(_portCtrl.text.trim()) ?? 0;
+                                final subRaw = _pathCtrl.text.trim().isEmpty
+                                    ? '/'
+                                    : _pathCtrl.text.trim();
+                                final openInApp = widget.onOpenInAppWebView;
+                                if (portNum >= 1 &&
+                                    portNum <= 65535 &&
+                                    openInApp != null) {
+                                  Navigator.of(context).pop();
+                                  openInApp(
+                                    portNum,
+                                    subpath:
+                                        subRaw.startsWith('/') ? subRaw : '/$subRaw',
+                                    label: '端口 :$portNum',
+                                  );
+                                  return;
+                                }
                                 final uri = _buildManualUri();
                                 if (uri == null) {
                                   ScaffoldMessenger.maybeOf(context)
@@ -1461,13 +1522,30 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                                       FilledButton.tonalIcon(
                                         onPressed: uri == null
                                             ? null
-                                            : () => unawaited(
+                                            : () {
+                                                final openInApp =
+                                                    widget.onOpenInAppWebView;
+                                                if (openInApp != null) {
+                                                  final label = entry
+                                                          .processName.isNotEmpty
+                                                      ? '${entry.processName} :${entry.port}'
+                                                      : '端口 :${entry.port}';
+                                                  Navigator.of(context).pop();
+                                                  openInApp(
+                                                    entry.port,
+                                                    subpath: entry.previewPath,
+                                                    label: label,
+                                                  );
+                                                  return;
+                                                }
+                                                unawaited(
                                                   _openDevPreview(
                                                     context,
                                                     uri,
                                                     inApp: true,
                                                   ),
-                                                ),
+                                                );
+                                              },
                                         icon: const Icon(
                                           Icons.open_in_browser_rounded,
                                           size: 14,
@@ -1480,6 +1558,21 @@ class _DevPortsSheetState extends State<_DevPortsSheet> {
                                           visualDensity: VisualDensity.compact,
                                         ),
                                       ),
+                                      if (widget.onPinMiniApp != null) ...[
+                                        const SizedBox(width: 4),
+                                        IconButton(
+                                          tooltip: '固定为小程序',
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () => unawaited(
+                                            widget.onPinMiniApp!(entry),
+                                          ),
+                                          icon: Icon(
+                                            Icons.push_pin_outlined,
+                                            size: 16,
+                                            color: p.accent,
+                                          ),
+                                        ),
+                                      ],
                                       const SizedBox(width: 6),
                                       OutlinedButton.icon(
                                         onPressed: uri == null

@@ -19,7 +19,7 @@ import subprocess
 import urllib.request
 from typing import Any
 
-NATIVE_VERSION = 10
+NATIVE_VERSION = 11
 
 NATIVE_WATCH_PATHS = (
     "client-app/assets/android_overlay",

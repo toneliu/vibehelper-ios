@@ -16,6 +16,11 @@ import '../../core/vibe_socket_client.dart';
 import '../../protocol/messages.dart';
 import '../connection/connection_controller.dart';
 import '../connection/host_pair_dialog.dart';
+import '../miniapps/miniapp_launcher_sheet.dart';
+import '../miniapps/miniapp_models.dart';
+import '../miniapps/miniapp_overlay.dart';
+import '../miniapps/miniapp_runtime_controller.dart';
+import '../miniapps/miniapp_store.dart';
 import '../reader/native_chat_view.dart';
 import '../reader/window_content_controller.dart';
 import '../stream/remote_direct_ime.dart';
@@ -208,6 +213,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     unawaited(_refreshPermissions());
     unawaited(ref.read(offlineOutboxProvider.notifier).ensureLoaded());
     unawaited(ref.read(promptTemplatesProvider.notifier).ensureLoaded());
+    unawaited(ref.read(miniAppStoreProvider.notifier).ensureLoaded());
+    _attachMiniAppBridge();
+    globalOpenStaticMiniAppHandler = _openStaticPathAsMiniApp;
     _syncKeepAlive();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -251,6 +259,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     if (connected) {
       unawaited(_loadHostApps());
       unawaited(_loadProjects());
+      unawaited(_refreshMiniApps());
       unawaited(ref.read(appUpdateProvider.notifier).syncOnConnected());
       final cs = ref.read(windowContentProvider);
       final contentCtrl = ref.read(windowContentProvider.notifier);
@@ -635,6 +644,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   @override
   void dispose() {
     OverlayNotifier.setActionHandler(null);
+    if (identical(globalOpenStaticMiniAppHandler, _openStaticPathAsMiniApp)) {
+      globalOpenStaticMiniAppHandler = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     _pauseSendTimer?.cancel();
     _draftSyncDebounce?.cancel();
@@ -1544,6 +1556,187 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     );
   }
 
+  void _attachMiniAppBridge() {
+    ref.read(miniAppRuntimeProvider).attachCallbacks(
+          BridgeHostCallbacks(
+            readHostHttpBase: () =>
+                httpBaseFromWsUrl(ref.read(settingsProvider).wsUrl),
+            readHostToken: () => ref.read(settingsProvider).token,
+            readTlsCertSha256: () =>
+                ref.read(settingsProvider).activeHost.tlsCertSha256,
+            onToast: (msg, {bool isError = false}) =>
+                _showTopNotice(msg, isError: isError),
+            onSendToAi: (text, {bool autoEnter = false}) async {
+              if (autoEnter) {
+                await _sendText(overrideText: text);
+              } else {
+                _insertDraft(text);
+                ref.read(miniAppRuntimeProvider).minimizeActive();
+              }
+              return true;
+            },
+            confirmSensitivePermission: _confirmMiniAppBridgePermission,
+          ),
+        );
+  }
+
+  Future<bool> _confirmMiniAppBridgePermission(
+    MiniAppEntry app,
+    String method,
+    String summary,
+  ) async {
+    if (!mounted) return false;
+    final p = VibeTheme.paletteOf(context);
+    final res = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        backgroundColor: p.panel,
+        title: Text(
+          '小程序「${app.name}」请求授权',
+          style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: p.text),
+        ),
+        content: Text(
+          '操作类型：$method\n\n$summary\n\n仅允许当前已信任的宿主机来源执行该操作。是否允许本次会话使用该能力？',
+          style: TextStyle(fontSize: 13, color: p.text),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dlgCtx).pop(false),
+            child: const Text('拒绝'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dlgCtx).pop(true),
+            child: const Text('允许'),
+          ),
+        ],
+      ),
+    );
+    return res == true;
+  }
+
+  Future<void> _refreshMiniApps() async {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null || base.trim().isEmpty) return;
+    await ref.read(miniAppStoreProvider.notifier).refreshFromHost(
+          hostHttpBase: base,
+          hostToken: settings.token,
+          tlsCertSha256: settings.activeHost.tlsCertSha256,
+        );
+  }
+
+  void _openMiniAppLauncher() {
+    final p = VibeTheme.paletteOf(context);
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    unawaited(
+      showMiniAppLauncherSheet(
+        context: context,
+        ref: ref,
+        palette: p,
+        hostHttpBase: base,
+        hostToken: settings.token,
+        tlsCertSha256: settings.activeHost.tlsCertSha256,
+        onNotice: _showTopNotice,
+      ),
+    );
+  }
+
+  void _openDevPortInMiniApp(
+    int port, {
+    String subpath = '/',
+    String? label,
+  }) {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null || base.trim().isEmpty) {
+      _showTopNotice('当前主机地址无效', isError: true);
+      return;
+    }
+    final normSub = subpath.trim().isEmpty
+        ? '/'
+        : (subpath.trim().startsWith('/') ? subpath.trim() : '/${subpath.trim()}');
+    final entry = MiniAppEntry(
+      id: 'adhoc:port:$port$normSub',
+      name: (label != null && label.trim().isNotEmpty) ? label.trim() : '端口 :$port',
+      kind: MiniAppKind.port,
+      port: port,
+      subpath: normSub,
+      bridgeEnabled: true,
+      pinned: false,
+    );
+    unawaited(
+      ref.read(miniAppRuntimeProvider).openApp(
+            entry,
+            hostHttpBase: base,
+            hostToken: settings.token,
+          ),
+    );
+  }
+
+  Future<void> _pinDevPortMiniApp(DevPortEntry entry) async {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null || base.trim().isEmpty) return;
+    try {
+      await ref.read(miniAppStoreProvider.notifier).upsertToHost(
+            hostHttpBase: base,
+            hostToken: settings.token,
+            tlsCertSha256: settings.activeHost.tlsCertSha256,
+            draft: MiniAppEntry(
+              id: '',
+              name: entry.processName.isNotEmpty
+                  ? '${entry.processName} :${entry.port}'
+                  : '端口 :${entry.port}',
+              kind: MiniAppKind.port,
+              port: entry.port,
+              subpath: entry.previewPath,
+              bridgeEnabled: true,
+              pinned: true,
+            ),
+          );
+      _showTopNotice('已固定 :${entry.port} 到小程序');
+    } catch (e) {
+      _showTopNotice('固定失败: $e', isError: true);
+    }
+  }
+
+  Future<void> _openStaticPathAsMiniApp(
+    String path, {
+    String? name,
+    bool pin = false,
+  }) async {
+    final settings = ref.read(settingsProvider);
+    final base = httpBaseFromWsUrl(settings.wsUrl);
+    if (base == null || base.trim().isEmpty) {
+      _showTopNotice('请先连接宿主机后再运行静态小程序', isError: true);
+      return;
+    }
+    try {
+      final saved = await ref.read(miniAppStoreProvider.notifier).upsertToHost(
+            hostHttpBase: base,
+            hostToken: settings.token,
+            tlsCertSha256: settings.activeHost.tlsCertSha256,
+            draft: MiniAppEntry(
+              id: '',
+              name: (name ?? '').trim(),
+              kind: MiniAppKind.staticApp,
+              path: path,
+              bridgeEnabled: true,
+              pinned: pin,
+            ),
+          );
+      if (saved == null) return;
+      await ref.read(miniAppRuntimeProvider).openApp(
+            saved,
+            hostHttpBase: base,
+            hostToken: settings.token,
+          );
+    } catch (e) {
+      _showTopNotice('启动静态小程序失败: $e', isError: true);
+    }
+  }
+
   void _openWindowPickerSheet() {
     final p = VibeTheme.paletteOf(context);
     var sheetOpen = true;
@@ -1969,6 +2162,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           final connectedAt = DateTime.now();
           unawaited(_loadHostApps());
           unawaited(_loadProjects());
+          unawaited(_refreshMiniApps());
           Future<void>.delayed(const Duration(milliseconds: 450), () {
             if (!mounted) return;
             final cs = ref.read(windowContentProvider);
@@ -2045,8 +2239,20 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
           : '新对话',
     };
 
-    return Scaffold(
-      key: _scaffoldKey,
+    final hasActiveMiniApp = ref.watch(
+      miniAppRuntimeProvider.select((r) => r.activeAppId != null),
+    );
+
+    return PopScope(
+      canPop: !hasActiveMiniApp,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unawaited(ref.read(miniAppRuntimeProvider).handleSystemBack());
+      },
+      child: Stack(
+        children: [
+          Scaffold(
+            key: _scaffoldKey,
       backgroundColor: p.bg,
       drawer: MobileSessionDrawer(
         palette: p,
@@ -2686,6 +2892,9 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                         onSwitchTab: _switchToTab,
                         onNotice: (msg, {bool isError = false}) =>
                             _showTopNotice(msg, isError: isError),
+                        onOpenInAppPort: _openDevPortInMiniApp,
+                        onOpenMiniApps: _openMiniAppLauncher,
+                        onPinDevPortMiniApp: _pinDevPortMiniApp,
                       ),
                     ),
                     RepaintBoundary(
@@ -2731,6 +2940,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       ),
       bottomNavigationBar:
           (_tabIndex.clamp(0, 4) == 1 && _screenImmersive) ? null : _buildBottomNavBar(p),
+          ),
+          MiniAppOverlayHost(
+            palette: p,
+            hostHttpBase: httpBaseFromWsUrl(settings.wsUrl),
+            hostToken: settings.token,
+            tlsCertSha256: settings.activeHost.tlsCertSha256,
+            onOpenLauncher: _openMiniAppLauncher,
+            onNotice: _showTopNotice,
+          ),
+        ],
+      ),
     );
   }
 
@@ -2998,6 +3218,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           final next = cur.isEmpty ? snippet : '$cur\n$snippet';
                           _insertDraft(next);
                         },
+                        onOpenMiniApps: _openMiniAppLauncher,
                         scrollToLatestSignal: _chatScrollToLatest,
                       ),
                       (code, cwd) {
@@ -3091,6 +3312,8 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
                           hostToken: settings.token,
                           tlsCertSha256: settings.activeHost.tlsCertSha256,
                           palette: p,
+                          onOpenInAppWebView: _openDevPortInMiniApp,
+                          onPinMiniApp: _pinDevPortMiniApp,
                         ),
                       );
                     }

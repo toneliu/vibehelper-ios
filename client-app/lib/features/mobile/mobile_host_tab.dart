@@ -67,6 +67,9 @@ class MobileHostTab extends ConsumerWidget {
     required this.onFocusIde,
     required this.onSwitchTab,
     required this.onNotice,
+    this.onOpenInAppPort,
+    this.onOpenMiniApps,
+    this.onPinDevPortMiniApp,
   });
 
   final VibePalette palette;
@@ -93,6 +96,10 @@ class MobileHostTab extends ConsumerWidget {
   final Future<void> Function(HostIdeApp app) onFocusIde;
   final void Function(int tabIndex) onSwitchTab;
   final void Function(String msg, {bool isError}) onNotice;
+  final void Function(int port, {String subpath, String? label})?
+      onOpenInAppPort;
+  final VoidCallback? onOpenMiniApps;
+  final Future<void> Function(DevPortEntry entry)? onPinDevPortMiniApp;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -190,6 +197,9 @@ class MobileHostTab extends ConsumerWidget {
             tlsCertSha256: settings.activeHost.tlsCertSha256,
             connected: connected,
             palette: p,
+            onOpenInAppWebView: onOpenInAppPort,
+            onOpenMiniAppLauncher: onOpenMiniApps,
+            onPinMiniApp: onPinDevPortMiniApp,
           ),
           const SizedBox(height: 10),
 
