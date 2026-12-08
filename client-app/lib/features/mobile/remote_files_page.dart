@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/pinned_http_client.dart';
 import '../../core/theme.dart';
+import '../reader/code_file_preview_sheet.dart';
 import '../reader/code_highlighter.dart';
 import '../reader/vibe_markdown_view.dart';
 import 'git_changes_sheet.dart';
@@ -273,7 +274,7 @@ class _RemoteFilesPageState extends State<RemoteFilesPage> {
             .where((e) => _entryName(e).toLowerCase().contains(query))
             .toList();
     int byName(Map<String, dynamic> a, Map<String, dynamic> b) =>
-        _entryName(a).toLowerCase().compareTo(_entryName(b).toLowerCase());
+        compareNaturalNames(_entryName(a), _entryName(b));
     list.sort((a, b) {
       final da = _entryIsDir(a), db = _entryIsDir(b);
       if (da != db) return da ? -1 : 1; // dirs always first

@@ -333,8 +333,149 @@ Color _dirEntryColor(VibePalette p, Map<String, dynamic> entry) {
   return p.muted;
 }
 
+final RegExp _naturalTokenRe = RegExp(r'\d+|\D+');
+
+int compareNaturalNames(String a, String b) {
+  final la = a.toLowerCase();
+  final lb = b.toLowerCase();
+  final ma = _naturalTokenRe.allMatches(la).map((m) => m.group(0)!).toList();
+  final mb = _naturalTokenRe.allMatches(lb).map((m) => m.group(0)!).toList();
+  final len = math.min(ma.length, mb.length);
+  for (int i = 0; i < len; i++) {
+    final pa = ma[i];
+    final pb = mb[i];
+    if (pa == pb) continue;
+    final aNum = pa.codeUnitAt(0) >= 48 && pa.codeUnitAt(0) <= 57;
+    final bNum = pb.codeUnitAt(0) >= 48 && pb.codeUnitAt(0) <= 57;
+    if (aNum && bNum) {
+      final cmp = BigInt.parse(pa).compareTo(BigInt.parse(pb));
+      if (cmp != 0) return cmp;
+    }
+    final cmp = pa.compareTo(pb);
+    if (cmp != 0) return cmp;
+  }
+  if (ma.length != mb.length) return ma.length.compareTo(mb.length);
+  final lowCmp = la.compareTo(lb);
+  return lowCmp != 0 ? lowCmp : a.compareTo(b);
+}
+
+const String _kDirSortPrefsKey = 'vh_dir_preview_sort_v1';
+const Set<String> _kValidDirSortModes = {
+  'name_asc',
+  'name_desc',
+  'mtime_desc',
+  'mtime_asc',
+  'size_desc',
+  'size_asc',
+};
+final ValueNotifier<String> dirPreviewSortNotifier =
+    ValueNotifier<String>('name_asc');
+bool _dirPreviewSortLoaded = false;
+
+Future<String> loadDirPreviewSortMode({bool force = false}) async {
+  if (!force && _dirPreviewSortLoaded) {
+    return dirPreviewSortNotifier.value;
+  }
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = (prefs.getString(_kDirSortPrefsKey) ?? '').trim();
+    if (_kValidDirSortModes.contains(saved)) {
+      dirPreviewSortNotifier.value = saved;
+    }
+  } catch (_) {
+  } finally {
+    _dirPreviewSortLoaded = true;
+  }
+  return dirPreviewSortNotifier.value;
+}
+
+Future<void> setDirPreviewSortMode(String mode) async {
+  final next = _kValidDirSortModes.contains(mode) ? mode : 'name_asc';
+  dirPreviewSortNotifier.value = next;
+  _dirPreviewSortLoaded = true;
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kDirSortPrefsKey, next);
+  } catch (_) {}
+}
+
+String _dirSortShortLabel(String mode) {
+  return switch (mode) {
+    'name_desc' => '名称↓',
+    'mtime_desc' => '最新↓',
+    'mtime_asc' => '最早↑',
+    'size_desc' => '大小↓',
+    'size_asc' => '大小↑',
+    _ => '名称↑',
+  };
+}
+
+List<Map<String, dynamic>> sortDirEntries(
+  List<Map<String, dynamic>> entries,
+  String mode,
+) {
+  final list = List<Map<String, dynamic>>.of(entries);
+  list.sort((a, b) {
+    final da = a['is_dir'] == true;
+    final db = b['is_dir'] == true;
+    if (da != db) return da ? -1 : 1;
+    final nameA = (a['name'] as String?) ?? '';
+    final nameB = (b['name'] as String?) ?? '';
+    int cmp;
+    switch (mode) {
+      case 'name_desc':
+        cmp = -compareNaturalNames(nameA, nameB);
+        break;
+      case 'mtime_desc':
+        final ma = ((a['mtime'] as num?) ?? 0).toDouble();
+        final mb = ((b['mtime'] as num?) ?? 0).toDouble();
+        cmp = mb.compareTo(ma);
+        break;
+      case 'mtime_asc':
+        final ma = ((a['mtime'] as num?) ?? 0).toDouble();
+        final mb = ((b['mtime'] as num?) ?? 0).toDouble();
+        cmp = ma.compareTo(mb);
+        break;
+      case 'size_desc':
+        final sa = ((a['size_bytes'] as num?) ?? 0).toInt();
+        final sb = ((b['size_bytes'] as num?) ?? 0).toInt();
+        cmp = sb.compareTo(sa);
+        break;
+      case 'size_asc':
+        final sa = ((a['size_bytes'] as num?) ?? 0).toInt();
+        final sb = ((b['size_bytes'] as num?) ?? 0).toInt();
+        cmp = sa.compareTo(sb);
+        break;
+      default:
+        cmp = compareNaturalNames(nameA, nameB);
+    }
+    if (cmp == 0) {
+      cmp = compareNaturalNames(nameA, nameB);
+    }
+    return cmp;
+  });
+  return list;
+}
+
+String _formatDirEntryMtime(double mtime) {
+  if (mtime <= 0) return '';
+  final dt = DateTime.fromMillisecondsSinceEpoch((mtime * 1000).round());
+  String two(int v) => v.toString().padLeft(2, '0');
+  final now = DateTime.now();
+  final hhmm = '${two(dt.hour)}:${two(dt.minute)}';
+  if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
+    return hhmm;
+  }
+  return '${two(dt.month)}-${two(dt.day)} $hhmm';
+}
+
 String _dirEntrySubtitle(Map<String, dynamic> entry) {
-  if (entry['is_dir'] == true) return '文件夹';
+  final rawMtime = entry['mtime'];
+  final mtimeSec = rawMtime is num ? rawMtime.toDouble() : 0.0;
+  final mtimeLabel = _formatDirEntryMtime(mtimeSec);
+  if (entry['is_dir'] == true) {
+    return mtimeLabel.isNotEmpty ? '文件夹 · $mtimeLabel' : '文件夹';
+  }
   final kind = (entry['kind'] as String?) ?? '';
   final kindLabel = switch (kind) {
     'image' => '图片',
@@ -345,7 +486,11 @@ String _dirEntrySubtitle(Map<String, dynamic> entry) {
   final rawSize = entry['size_bytes'];
   final sizeBytes = rawSize is num ? rawSize.toInt() : 0;
   final sizeLabel = formatFileSize(sizeBytes);
-  return sizeLabel.isNotEmpty ? '$kindLabel · $sizeLabel' : kindLabel;
+  return [
+    kindLabel,
+    if (sizeLabel.isNotEmpty) sizeLabel,
+    if (mtimeLabel.isNotEmpty) mtimeLabel,
+  ].join(' · ');
 }
 
 Future<void> _fetchDirectoryListing(
@@ -538,6 +683,98 @@ Widget _buildDirHeaderActions(
               const SizedBox(width: 8),
               Builder(
                 builder: (_) {
+                  if (!_dirPreviewSortLoaded) {
+                    unawaited(loadDirPreviewSortMode());
+                  }
+                  return ValueListenableBuilder<String>(
+                    valueListenable: dirPreviewSortNotifier,
+                    builder: (ctx, sortMode, __) {
+                      const sortOptions = <(String, String)>[
+                        ('name_asc', '名称（自然升序 1→10）'),
+                        ('name_desc', '名称（自然降序 10→1）'),
+                        ('mtime_desc', '修改时间（最新优先）'),
+                        ('mtime_asc', '修改时间（最早优先）'),
+                        ('size_desc', '文件大小（从大到小）'),
+                        ('size_asc', '文件大小（从小到大）'),
+                      ];
+                      return PopupMenuButton<String>(
+                        key: const ValueKey('vh_dir_sort_btn'),
+                        tooltip: '排序方式',
+                        color: p.panel,
+                        initialValue: sortMode,
+                        onSelected: (val) {
+                          HapticFeedback.selectionClick();
+                          unawaited(setDirPreviewSortMode(val));
+                        },
+                        itemBuilder: (_) => sortOptions.map((opt) {
+                          final active = opt.$1 == sortMode;
+                          return PopupMenuItem<String>(
+                            value: opt.$1,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  active
+                                      ? Icons.check_rounded
+                                      : Icons.sort_rounded,
+                                  size: 16,
+                                  color: active ? p.accent : p.muted,
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  opt.$2,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: active
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: active ? p.accent : p.text,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }).toList(),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: sortMode != 'name_asc'
+                                  ? p.accent.withValues(alpha: 0.6)
+                                  : p.border,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.sort_rounded,
+                                size: 14,
+                                color:
+                                    sortMode != 'name_asc' ? p.accent : p.text,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                _dirSortShortLabel(sortMode),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color:
+                                      sortMode != 'name_asc' ? p.accent : p.text,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+              const SizedBox(width: 8),
+              Builder(
+                builder: (_) {
                   if (!_favoritePathsLoaded) {
                     unawaited(loadFavoritePaths());
                   }
@@ -648,88 +885,100 @@ Widget _buildDirBody(
     );
   }
 
-  return ListView.separated(
-    controller: state._vScrollCtrl,
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-    itemCount: entries.length,
-    separatorBuilder: (_, __) => const SizedBox(height: 6),
-    itemBuilder: (ctx, idx) {
-      final entry = entries[idx];
-      final name = (entry['name'] as String?) ?? '';
-      final entryPath = (entry['path'] as String?) ?? '';
-      final isDir = entry['is_dir'] == true;
-      final iconColor = _dirEntryColor(p, entry);
-      return Material(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(12),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: () {
-            if (entryPath.isEmpty) return;
-            if (isDir) {
-              unawaited(_fetchDirectoryListing(
-                state,
-                entryPath,
-                pushHistory: true,
-                applyState: applyState,
-              ));
-            } else {
-              unawaited(openCodeFilePreviewSheet(
-                context,
-                hostHttpBase: state.widget.hostHttpBase,
-                hostToken: state.widget.hostToken,
-                tlsCertSha256: state.widget.tlsCertSha256,
-                rawPath: entryPath,
-                baseDir: cwd,
-                onQuoteToChat: state.widget.onQuoteToChat,
-              ));
-            }
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
+  if (!_dirPreviewSortLoaded) {
+    unawaited(loadDirPreviewSortMode());
+  }
+
+  return ValueListenableBuilder<String>(
+    valueListenable: dirPreviewSortNotifier,
+    builder: (_, sortMode, __) {
+      final sortedEntries = sortDirEntries(entries, sortMode);
+      return ListView.separated(
+        controller: state._vScrollCtrl,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        itemCount: sortedEntries.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 6),
+        itemBuilder: (ctx, idx) {
+          final entry = sortedEntries[idx];
+          final name = (entry['name'] as String?) ?? '';
+          final entryPath = (entry['path'] as String?) ?? '';
+          final isDir = entry['is_dir'] == true;
+          final iconColor = _dirEntryColor(p, entry);
+          return Material(
+            color: p.panel,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: p.border),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: iconColor.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Icon(_dirEntryIcon(entry), size: 19, color: iconColor),
+              onTap: () {
+                if (entryPath.isEmpty) return;
+                if (isDir) {
+                  unawaited(_fetchDirectoryListing(
+                    state,
+                    entryPath,
+                    pushHistory: true,
+                    applyState: applyState,
+                  ));
+                } else {
+                  unawaited(openCodeFilePreviewSheet(
+                    context,
+                    hostHttpBase: state.widget.hostHttpBase,
+                    hostToken: state.widget.hostToken,
+                    tlsCertSha256: state.widget.tlsCertSha256,
+                    rawPath: entryPath,
+                    baseDir: cwd,
+                    onQuoteToChat: state.widget.onQuoteToChat,
+                  ));
+                }
+              },
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: p.border),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: isDir ? FontWeight.w700 : FontWeight.w600,
-                          color: p.text,
-                        ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: iconColor.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(9),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _dirEntrySubtitle(entry),
-                        style: TextStyle(fontSize: 11, color: p.muted),
+                      child: Icon(_dirEntryIcon(entry), size: 19, color: iconColor),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight:
+                                  isDir ? FontWeight.w700 : FontWeight.w600,
+                              color: p.text,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _dirEntrySubtitle(entry),
+                            style: TextStyle(fontSize: 11, color: p.muted),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                    Icon(Icons.chevron_right_rounded, size: 18, color: p.muted),
+                  ],
                 ),
-                Icon(Icons.chevron_right_rounded, size: 18, color: p.muted),
-              ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       );
     },
   );

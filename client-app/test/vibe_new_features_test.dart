@@ -1863,5 +1863,193 @@ void main() {
         expect(find.text('查看源码'), findsOneWidget);
       },
     );
+
+    test('compareNaturalNames sorts numeric prefixes naturally', () {
+      final items = ['107_a', '108_b', '10_c', '11_d', '131_e', '13_f', '2_z'];
+      items.sort(compareNaturalNames);
+      expect(items, [
+        '2_z',
+        '10_c',
+        '11_d',
+        '13_f',
+        '107_a',
+        '108_b',
+        '131_e',
+      ]);
+    });
+
+    testWidgets(
+      'directory preview defaults to natural sort and switches sort modes via sort button',
+      (tester) async {
+        final prevHttpOverrides = HttpOverrides.current;
+        HttpOverrides.global = null;
+        addTearDown(() => HttpOverrides.global = prevHttpOverrides);
+
+        SharedPreferences.setMockInitialValues(<String, Object>{});
+        await setDirPreviewSortMode('name_asc');
+        addTearDown(() async => setDirPreviewSortMode('name_asc'));
+
+        HttpServer? server;
+        final previewDone = Completer<void>();
+        await tester.runAsync(() async {
+          server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          server!.listen((req) async {
+            if (req.uri.path == '/api/files/preview') {
+              req.response.statusCode = 200;
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'ok': true,
+                  'data': {
+                    'is_dir': true,
+                    'path': '/tmp/pack',
+                    'name': 'pack',
+                    'parent': '/tmp',
+                    'truncated': false,
+                    'entries': [
+                      {
+                        'name': '107_a',
+                        'path': '/tmp/pack/107_a',
+                        'is_dir': true,
+                        'kind': 'dir',
+                        'size_bytes': 0,
+                        'mtime': 4000,
+                      },
+                      {
+                        'name': '10_c',
+                        'path': '/tmp/pack/10_c',
+                        'is_dir': true,
+                        'kind': 'dir',
+                        'size_bytes': 0,
+                        'mtime': 1000,
+                      },
+                      {
+                        'name': '131_e',
+                        'path': '/tmp/pack/131_e',
+                        'is_dir': true,
+                        'kind': 'dir',
+                        'size_bytes': 0,
+                        'mtime': 2000,
+                      },
+                      {
+                        'name': '13_f',
+                        'path': '/tmp/pack/13_f',
+                        'is_dir': true,
+                        'kind': 'dir',
+                        'size_bytes': 0,
+                        'mtime': 3000,
+                      },
+                      {
+                        'name': 'small.txt',
+                        'path': '/tmp/pack/small.txt',
+                        'is_dir': false,
+                        'kind': 'code',
+                        'size_bytes': 100,
+                        'mtime': 1500,
+                      },
+                      {
+                        'name': 'big.txt',
+                        'path': '/tmp/pack/big.txt',
+                        'is_dir': false,
+                        'kind': 'code',
+                        'size_bytes': 5000,
+                        'mtime': 1600,
+                      },
+                    ],
+                  },
+                }),
+              );
+              await req.response.close();
+              if (!previewDone.isCompleted) previewDone.complete();
+              return;
+            }
+            req.response.statusCode = 404;
+            await req.response.close();
+          });
+        });
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            await server?.close(force: true);
+          });
+        });
+
+        final hostBase = 'http://127.0.0.1:${server!.port}';
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () {
+                    unawaited(
+                      openCodeFilePreviewSheet(
+                        ctx,
+                        hostHttpBase: hostBase,
+                        hostToken: 'tok',
+                        rawPath: '/tmp/pack',
+                      ),
+                    );
+                  },
+                  child: const Text('OpenSortPack'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('OpenSortPack'));
+        await tester.pump();
+        for (int i = 0; i < 60 && !previewDone.isCompleted; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        for (int i = 0; i < 30 && find.text('10_c').evaluate().isEmpty; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump(const Duration(milliseconds: 25));
+        }
+        await tester.pumpAndSettle();
+
+        double yOf(String label) => tester.getTopLeft(find.text(label)).dy;
+
+        // Default: natural ascending 10_c < 13_f < 107_a < 131_e
+        expect(yOf('10_c'), lessThan(yOf('13_f')));
+        expect(yOf('13_f'), lessThan(yOf('107_a')));
+        expect(yOf('107_a'), lessThan(yOf('131_e')));
+
+        // Switch to natural descending
+        final sortBtn = find.byKey(const ValueKey('vh_dir_sort_btn'));
+        await tester.ensureVisible(sortBtn);
+        await tester.tap(sortBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('名称（自然降序 10→1）'));
+        await tester.pumpAndSettle();
+
+        expect(yOf('131_e'), lessThan(yOf('107_a')));
+        expect(yOf('107_a'), lessThan(yOf('13_f')));
+        expect(yOf('13_f'), lessThan(yOf('10_c')));
+
+        // Switch to mtime descending -> 107_a (4000) is first among dirs
+        await tester.tap(sortBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('修改时间（最新优先）'));
+        await tester.pumpAndSettle();
+
+        expect(yOf('107_a'), lessThan(yOf('13_f')));
+        expect(yOf('13_f'), lessThan(yOf('131_e')));
+        expect(yOf('131_e'), lessThan(yOf('10_c')));
+
+        // Switch to size descending -> dirs still stay above files, and big.txt > small.txt
+        await tester.tap(sortBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('文件大小（从大到小）'));
+        await tester.pumpAndSettle();
+
+        expect(yOf('10_c'), lessThan(yOf('big.txt')));
+        expect(yOf('big.txt'), lessThan(yOf('small.txt')));
+      },
+    );
   });
 }
