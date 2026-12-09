@@ -476,4 +476,39 @@ void main() {
     await store.switchHost('http://host-a:8765');
     expect(store.state.items.map((e) => e.id).toList(), ['app-a1']);
   });
+
+  test('Native multi-window onWindowAction pin invokes onPinMiniApp and updates metadata',
+      () async {
+    final ctrl = MiniAppRuntimeController(
+      webFactory: (events) => _FakeWebHandle(events),
+    );
+    MiniAppEntry? pinnedDraft;
+    ctrl.attachCallbacks(
+      BridgeHostCallbacks(
+        readHostHttpBase: () => 'http://127.0.0.1:8765',
+        readHostToken: () => 'tok',
+        readTlsCertSha256: () => '',
+        onToast: (_, {bool isError = false}) {},
+        onSendToAi: (_, {bool autoEnter = false}) async => true,
+        confirmSensitivePermission: (_, __, ___) async => true,
+        onPinMiniApp: (draft) async {
+          pinnedDraft = draft;
+          return draft.copyWith(id: 'app-saved-8899');
+        },
+      ),
+    );
+
+    ctrl.onNativeWindowEventForTest('onWindowAction', {
+      'appId': 'adhoc:port:8899/',
+      'action': 'pin',
+      'title': 'OmniStudio V2',
+      'kind': 'port',
+      'port': 8899,
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(pinnedDraft, isNotNull);
+    expect(pinnedDraft!.pinned, isTrue);
+    expect(pinnedDraft!.port, 8899);
+    expect(pinnedDraft!.name, 'OmniStudio V2');
+  });
 }

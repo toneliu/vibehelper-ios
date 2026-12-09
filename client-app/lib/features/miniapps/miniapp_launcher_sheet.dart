@@ -316,6 +316,26 @@ class _MiniAppLauncherSheetState extends ConsumerState<_MiniAppLauncherSheet> {
     unawaited(_launchEntry(entry));
   }
 
+  Future<void> _quickPin() async {
+    final entry = parseQuickLaunchInput(_quickCtrl.text);
+    if (entry == null) {
+      widget.onNotice('请输入有效端口（如 :5173）、127.0.0.1 地址或网址', isError: true);
+      return;
+    }
+    try {
+      await ref.read(miniAppStoreProvider.notifier).upsertToHost(
+            hostHttpBase: widget.hostHttpBase,
+            hostToken: widget.hostToken,
+            tlsCertSha256: widget.tlsCertSha256,
+            draft: entry.copyWith(id: '', pinned: true),
+          );
+      if (mounted) _quickCtrl.clear();
+      widget.onNotice('已添加到我的小程序');
+    } catch (e) {
+      widget.onNotice('添加失败: $e', isError: true);
+    }
+  }
+
   Future<void> _createOrEditApp({MiniAppEntry? existing}) async {
     final draft = await showMiniAppEditorDialog(
       context: context,
@@ -462,6 +482,19 @@ class _MiniAppLauncherSheetState extends ConsumerState<_MiniAppLauncherSheet> {
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                       ),
                       child: const Text('打开', style: TextStyle(fontSize: 13)),
+                    ),
+                    const SizedBox(width: 6),
+                    IconButton.filledTonal(
+                      key: const ValueKey('vh_miniapp_quick_pin'),
+                      tooltip: '添加到我的小程序',
+                      onPressed: () => unawaited(_quickPin()),
+                      style: IconButton.styleFrom(
+                        backgroundColor: p.panelAlt,
+                        foregroundColor: p.accent,
+                        side: BorderSide(color: p.border),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                      icon: const Icon(Icons.push_pin_outlined, size: 18),
                     ),
                   ],
                 ),

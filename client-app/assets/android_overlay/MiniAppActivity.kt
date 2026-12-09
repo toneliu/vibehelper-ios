@@ -875,7 +875,17 @@ class MiniAppActivity : Activity() {
                 2 -> returnToMainApp()
                 3 -> {
                     pinned = true
-                    MiniAppWindowRegistry.emit("onWindowAction", mapOf("appId" to appId, "action" to "pin"))
+                    MiniAppWindowRegistry.emit(
+                        "onWindowAction",
+                        mapOf(
+                            "appId" to appId,
+                            "action" to "pin",
+                            "title" to currentDisplayTitle(),
+                            "kind" to appKind,
+                            "port" to appPort,
+                            "url" to currentPageUrl.ifEmpty { launchUrl },
+                        )
+                    )
                     Toast.makeText(this, "已请求固定到小程序桌面", Toast.LENGTH_SHORT).show()
                 }
                 4 -> {

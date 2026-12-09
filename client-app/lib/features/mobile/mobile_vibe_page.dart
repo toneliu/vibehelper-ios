@@ -1592,6 +1592,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
               return true;
             },
             confirmSensitivePermission: _confirmMiniAppBridgePermission,
+            onPinMiniApp: (draft) async {
+              final s = ref.read(settingsProvider);
+              final base = httpBaseFromWsUrl(s.wsUrl);
+              if (base == null || base.trim().isEmpty) return null;
+              return ref.read(miniAppStoreProvider.notifier).upsertToHost(
+                    hostHttpBase: base,
+                    hostToken: s.token,
+                    tlsCertSha256: s.activeHost.tlsCertSha256,
+                    draft: draft,
+                  );
+            },
           ),
         );
   }

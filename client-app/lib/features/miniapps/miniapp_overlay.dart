@@ -448,7 +448,17 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
     RunningMiniAppInstance active,
   ) async {
     final store = ref.read(miniAppStoreProvider);
-    final isPinned = store.items.any((e) => e.id == active.entry.id && e.pinned);
+    final isPinned = store.items.any((e) {
+      if (!e.pinned) return false;
+      if (e.id == active.entry.id) return true;
+      if (e.kind == MiniAppKind.port && active.entry.kind == MiniAppKind.port) {
+        return e.port == active.entry.port && e.subpath == active.entry.subpath;
+      }
+      if (e.kind == MiniAppKind.url && active.entry.kind == MiniAppKind.url) {
+        return e.url == active.entry.url;
+      }
+      return false;
+    });
     final trustedBridge = isTrustedMiniAppBridgeUrl(
       active.currentUrl.isNotEmpty ? active.currentUrl : active.launchUri.toString(),
       hostHttpBase: widget.hostHttpBase,
@@ -566,7 +576,10 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                                       hostHttpBase: widget.hostHttpBase,
                                       hostToken: widget.hostToken,
                                       tlsCertSha256: widget.tlsCertSha256,
-                                      draft: active.entry.copyWith(pinned: true),
+                                      draft: active.entry.copyWith(
+                                        name: active.displayTitle,
+                                        pinned: true,
+                                      ),
                                     );
                                 if (saved != null) {
                                   runtime.updateEntryMetadata(saved);

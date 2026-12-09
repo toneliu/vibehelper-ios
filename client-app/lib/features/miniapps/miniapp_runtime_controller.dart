@@ -27,6 +27,7 @@ class BridgeHostCallbacks {
     required this.onToast,
     required this.onSendToAi,
     required this.confirmSensitivePermission,
+    this.onPinMiniApp,
   });
 
   final String? Function() readHostHttpBase;
@@ -36,6 +37,7 @@ class BridgeHostCallbacks {
   final void Function(String message, {bool isError}) onToast;
   final Future<bool> Function(String text, {bool autoEnter}) onSendToAi;
   final BridgeConfirmPermissionCallback confirmSensitivePermission;
+  final Future<MiniAppEntry?> Function(MiniAppEntry draft)? onPinMiniApp;
 }
 
 /// Abstract WebView handle so headless tests can run LRU/Bridge logic cleanly.
@@ -329,6 +331,48 @@ class MiniAppRuntimeController extends ChangeNotifier {
         return;
       case 'onWindowAction':
         final action = (args['action'] ?? '').toString().trim();
+        if (action == 'pin') {
+          final pinFn = _callbacks?.onPinMiniApp;
+          if (pinFn == null) return;
+          final incomingTitle = (args['title'] ?? '').toString().trim();
+          final MiniAppEntry draft;
+          if (idx != -1) {
+            final inst = _instances[idx];
+            final baseName =
+                incomingTitle.isNotEmpty ? incomingTitle : inst.displayTitle;
+            draft = inst.entry.copyWith(name: baseName, pinned: true);
+          } else {
+            final kindWire = (args['kind'] ?? 'port').toString().trim();
+            final kind = MiniAppKind.fromWire(kindWire);
+            final port = (args['port'] as num?)?.toInt() ?? 0;
+            final url = (args['url'] ?? '').toString().trim();
+            final fallbackName = incomingTitle.isNotEmpty
+                ? incomingTitle
+                : (kind == MiniAppKind.port && port > 0
+                    ? '端口 :$port'
+                    : (url.isNotEmpty ? url : appId));
+            draft = MiniAppEntry(
+              id: '',
+              name: fallbackName,
+              kind: kind,
+              port: port,
+              url: kind == MiniAppKind.url ? url : '',
+              bridgeEnabled: kind != MiniAppKind.url,
+              pinned: true,
+            );
+          }
+          unawaited(
+            pinFn(draft).then((saved) {
+              if (saved != null) {
+                updateEntryMetadata(saved);
+              }
+              _callbacks?.onToast('已固定到小程序桌面');
+            }).catchError((e) {
+              _callbacks?.onToast('固定失败: $e', isError: true);
+            }),
+          );
+          return;
+        }
         if (action == 'sendErrorsToAi') {
           final port = (args['port'] as num?)?.toInt() ??
               (idx != -1 ? _instances[idx].entry.port : 0);
