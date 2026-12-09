@@ -1564,6 +1564,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             readHostToken: () => ref.read(settingsProvider).token,
             readTlsCertSha256: () =>
                 ref.read(settingsProvider).activeHost.tlsCertSha256,
+            readIsDark: () => mounted && VibeTheme.paletteOf(context).isDark,
             onToast: (msg, {bool isError = false}) =>
                 _showTopNotice(msg, isError: isError),
             onSendToAi: (text, {bool autoEnter = false}) async {

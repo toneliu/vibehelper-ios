@@ -38,6 +38,7 @@ class MiniAppOverlayHost extends ConsumerStatefulWidget {
 class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
   double? _pillRight;
   double? _pillBottom;
+  double _headerDragDy = 0;
 
   @override
   Widget build(BuildContext context) {
@@ -48,17 +49,21 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
     }
 
     final active = runtime.activeInstance;
-    final activeIndex = active == null
+    final embeddedInstances =
+        instances.where((e) => !e.isNativeWindow).toList(growable: false);
+    final activeIndex = active == null || embeddedInstances.isEmpty
         ? 0
-        : instances.indexWhere((e) => e.entry.id == active.entry.id).clamp(0, instances.length - 1);
+        : embeddedInstances
+            .indexWhere((e) => e.entry.id == active.entry.id)
+            .clamp(0, embeddedInstances.length - 1);
     final p = widget.palette;
 
     return Stack(
       children: [
-        // Keep-alive Offstage container preserving all running WebView states
+        // Keep-alive Offstage container preserving all running embedded WebView states
         Positioned.fill(
           child: Offstage(
-            offstage: active == null,
+            offstage: active == null || embeddedInstances.isEmpty,
             child: Material(
               color: p.bg,
               child: Column(
@@ -77,7 +82,7 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                     child: IndexedStack(
                       index: activeIndex,
                       children: [
-                        for (final inst in instances)
+                        for (final inst in embeddedInstances)
                           inst.web.buildView(ValueKey('vh_miniapp_web_${inst.entry.id}')),
                       ],
                     ),
@@ -103,20 +108,31 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
       hostHttpBase: widget.hostHttpBase,
       app: active.entry,
     );
-    return Container(
-      decoration: BoxDecoration(
-        color: p.panel,
-        border: Border(bottom: BorderSide(color: p.border)),
-      ),
-      child: SafeArea(
-        bottom: false,
-        child: SizedBox(
-          height: 48,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              children: [
-                if (active.canGoBack)
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragStart: (_) => _headerDragDy = 0,
+      onVerticalDragUpdate: (d) => _headerDragDy += d.delta.dy,
+      onVerticalDragEnd: (_) {
+        if (_headerDragDy >= 44) {
+          unawaited(runtime.reloadActive());
+        }
+        _headerDragDy = 0;
+      },
+      onVerticalDragCancel: () => _headerDragDy = 0,
+      child: Container(
+        decoration: BoxDecoration(
+          color: p.panel,
+          border: Border(bottom: BorderSide(color: p.border)),
+        ),
+        child: SafeArea(
+          bottom: false,
+          child: SizedBox(
+            height: 48,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                children: [
+                  if (active.canGoBack)
                   IconButton(
                     tooltip: '后退',
                     visualDensity: VisualDensity.compact,
@@ -194,6 +210,18 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                               ],
                             ),
                           ),
+                          if (active.isRefreshing)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 6),
+                              child: SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: p.accent,
+                                ),
+                              ),
+                            ),
                           if (runtime.instances.length > 1)
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
@@ -258,6 +286,7 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -346,7 +375,9 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                             shape: BoxShape.circle,
                           ),
                           child: Icon(
-                            latest.entry.iconData,
+                            latest.isNativeWindow
+                                ? Icons.open_in_new_rounded
+                                : latest.entry.iconData,
                             size: 13,
                             color: latest.entry.tintColor,
                           ),
@@ -472,7 +503,7 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                 const SizedBox(height: 10),
                 if (runtime.instances.length > 1) ...[
                   Text(
-                    '切换运行中的小程序 (${runtime.instances.length}/${MiniAppRuntimeController.maxAliveApps})',
+                    '切换运行中的小程序 (${runtime.instances.length})',
                     style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: p.muted),
                   ),
                   const SizedBox(height: 6),
@@ -675,7 +706,7 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '运行中的小程序 (${runtime.instances.length}/${MiniAppRuntimeController.maxAliveApps})',
+                        '运行中的小程序 (${runtime.instances.length})',
                         style: TextStyle(
                           fontSize: 14.5,
                           fontWeight: FontWeight.w700,
@@ -704,14 +735,24 @@ class _MiniAppOverlayHostState extends ConsumerState<MiniAppOverlayHost> {
                       backgroundColor: inst.entry.tintColor.withValues(alpha: 0.16),
                       child: Icon(inst.entry.iconData, size: 16, color: inst.entry.tintColor),
                     ),
-                    title: Text(
-                      inst.displayTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: p.text),
+                    title: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            inst.displayTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: p.text),
+                          ),
+                        ),
+                        if (inst.isNativeWindow) ...[
+                          const SizedBox(width: 6),
+                          Icon(Icons.open_in_new_rounded, size: 13, color: p.accent),
+                        ],
+                      ],
                     ),
                     subtitle: Text(
-                      inst.entry.subtitle,
+                      inst.isNativeWindow ? '${inst.entry.subtitle} · 独立系统窗口' : inst.entry.subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11, color: p.muted),

@@ -8,6 +8,7 @@ import '../mobile/dev_ports_sheet.dart';
 import 'miniapp_models.dart';
 import 'miniapp_runtime_controller.dart';
 import 'miniapp_store.dart';
+import 'miniapp_window_bridge.dart';
 
 /// Shows the WeChat-style Mini-App Launcher, Quick URL/Port Bar, Running Keep-Alive strip,
 /// Pinned/Auto-Discovered Mini-Apps Grid, and Active Host Dev Ports list.
@@ -377,6 +378,37 @@ class _MiniAppLauncherSheetState extends ConsumerState<_MiniAppLauncherSheet> {
                         ),
                       ),
                     ),
+                    if (MiniAppWindowBridge.isMultiWindowSupported)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: FilterChip(
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          selected: runtime.preferSeparateWindow,
+                          showCheckmark: false,
+                          avatar: Icon(
+                            Icons.open_in_new_rounded,
+                            size: 14,
+                            color: runtime.preferSeparateWindow ? p.accent : p.muted,
+                          ),
+                          label: Text(
+                            '多窗口',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: runtime.preferSeparateWindow ? p.accent : p.muted,
+                            ),
+                          ),
+                          selectedColor: p.accent.withValues(alpha: 0.14),
+                          backgroundColor: p.panelAlt,
+                          side: BorderSide(
+                            color: runtime.preferSeparateWindow
+                                ? p.accent.withValues(alpha: 0.5)
+                                : p.border,
+                          ),
+                          onSelected: (v) => runtime.setPreferSeparateWindow(v),
+                        ),
+                      ),
                     IconButton(
                       visualDensity: VisualDensity.compact,
                       tooltip: '刷新',
@@ -438,7 +470,7 @@ class _MiniAppLauncherSheetState extends ConsumerState<_MiniAppLauncherSheet> {
                 if (runtime.instances.isNotEmpty) ...[
                   const SizedBox(height: 14),
                   Text(
-                    '正在运行 (${runtime.instances.length}/${MiniAppRuntimeController.maxAliveApps})',
+                    '正在运行 (${runtime.instances.length})',
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: p.muted),
                   ),
                   const SizedBox(height: 8),
@@ -451,8 +483,15 @@ class _MiniAppLauncherSheetState extends ConsumerState<_MiniAppLauncherSheet> {
                       itemBuilder: (_, idx) {
                         final inst = runtime.instances[idx];
                         return InputChip(
-                          avatar: Icon(inst.entry.iconData, size: 15, color: inst.entry.tintColor),
-                          label: Text(inst.displayTitle, style: TextStyle(fontSize: 12, color: p.text)),
+                          avatar: Icon(
+                            inst.isNativeWindow ? Icons.open_in_new_rounded : inst.entry.iconData,
+                            size: 15,
+                            color: inst.entry.tintColor,
+                          ),
+                          label: Text(
+                            inst.isNativeWindow ? '${inst.displayTitle} · 窗口' : inst.displayTitle,
+                            style: TextStyle(fontSize: 12, color: p.text),
+                          ),
                           backgroundColor: p.panelAlt,
                           side: BorderSide(color: inst.entry.tintColor.withValues(alpha: 0.45)),
                           onPressed: () {

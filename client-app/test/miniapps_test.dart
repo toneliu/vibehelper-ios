@@ -15,6 +15,7 @@ class _FakeWebHandle implements MiniAppWebHandle {
   final MiniAppWebDelegateEvents events;
   final List<Uri> loadedUris = [];
   final List<String> executedJs = [];
+  int reloadCount = 0;
   bool canGoBackValue = false;
   bool disposed = false;
 
@@ -24,7 +25,9 @@ class _FakeWebHandle implements MiniAppWebHandle {
   }
 
   @override
-  Future<void> reload() async {}
+  Future<void> reload() async {
+    reloadCount++;
+  }
 
   @override
   Future<bool> canGoBack() async => canGoBackValue;
@@ -344,5 +347,64 @@ void main() {
     await tester.tap(miniFab);
     await tester.pump();
     expect(tappedMiniApps, isTrue);
+  });
+
+  test('MiniApp pull-to-refresh script, reload lifecycle, and native window events', () async {
+    final ctrl = MiniAppRuntimeController(
+      webFactory: (events) => _FakeWebHandle(events),
+    );
+    ctrl.attachCallbacks(
+      BridgeHostCallbacks(
+        readHostHttpBase: () => 'http://127.0.0.1:8765',
+        readHostToken: () => 'tok',
+        readTlsCertSha256: () => '',
+        readIsDark: () => true,
+        onToast: (_, {bool isError = false}) {},
+        onSendToAi: (_, {bool autoEnter = false}) async => true,
+        confirmSensitivePermission: (_, __, ___) async => true,
+      ),
+    );
+    expect(ctrl.preferSeparateWindow, isTrue);
+    ctrl.setPreferSeparateWindow(false);
+    expect(ctrl.preferSeparateWindow, isFalse);
+    ctrl.setPreferSeparateWindow(true);
+    expect(ctrl.preferSeparateWindow, isTrue);
+
+    final script = ctrl.buildPullToRefreshScript();
+    expect(script, contains('VibePullRefreshChannel'));
+    expect(script, contains('__vhPullRefreshInstalled'));
+
+    const app = MiniAppEntry(
+      id: 'app-5173',
+      name: 'Vite',
+      kind: MiniAppKind.port,
+      port: 5173,
+    );
+    await ctrl.openApp(app, hostHttpBase: 'http://127.0.0.1:8765', hostToken: 'tok');
+    final inst = ctrl.activeInstance!;
+    final fake = inst.web as _FakeWebHandle;
+
+    // Trigger pull-to-refresh event from delegate -> increments reload & sets isRefreshing
+    fake.events.onPullRefresh?.call();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(fake.reloadCount, 1);
+    expect(inst.isRefreshing, isTrue);
+
+    // Page finished clears isRefreshing and injects both VibeBridge + pull-to-refresh scripts
+    fake.events.onPageFinished('http://127.0.0.1:8765/api/dev-proxy/5173/');
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(inst.isRefreshing, isFalse);
+    expect(fake.executedJs.any((s) => s.contains('__vhBridgeResolve')), isTrue);
+    expect(fake.executedJs.any((s) => s.contains('VibePullRefreshChannel')), isTrue);
+
+    // Native window events update title and cleanly unregister closed windows
+    ctrl.onNativeWindowEventForTest('onWindowTitleChanged', {
+      'appId': 'app-5173',
+      'title': 'Dev Studio Window',
+    });
+    expect(ctrl.instances.single.pageTitle, 'Dev Studio Window');
+
+    ctrl.onNativeWindowEventForTest('onWindowClosed', {'appId': 'app-5173'});
+    expect(ctrl.instances, isEmpty);
   });
 }

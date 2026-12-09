@@ -7,7 +7,7 @@ class AppBuildInfo {
   static const int buildNumber =
       int.fromEnvironment('VH_BUILD_NUMBER', defaultValue: 7);
   static const int nativeVersion =
-      int.fromEnvironment('VH_NATIVE_VERSION', defaultValue: 11);
+      int.fromEnvironment('VH_NATIVE_VERSION', defaultValue: 12);
   static const String nativeFingerprint =
       String.fromEnvironment('VH_NATIVE_FP', defaultValue: '');
   static const String dartFingerprint =
