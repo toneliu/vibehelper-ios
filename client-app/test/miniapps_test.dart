@@ -397,6 +397,21 @@ void main() {
     expect(fake.executedJs.any((s) => s.contains('__vhBridgeResolve')), isTrue);
     expect(fake.executedJs.any((s) => s.contains('VibePullRefreshChannel')), isTrue);
 
+    // Pull-to-refresh on token-stripped Host proxy URL re-attaches vh_token via loadRequest
+    final loadedBeforeRefresh = fake.loadedUris.length;
+    fake.events.onPullRefresh?.call();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(fake.loadedUris.length, loadedBeforeRefresh + 1);
+    expect(fake.loadedUris.last.queryParameters['vh_token'], 'tok');
+
+    // External URL never leaks vh_token on reload
+    fake.events.onPageFinished('https://example.com/public');
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    fake.events.onPullRefresh?.call();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(fake.reloadCount, 2);
+    expect(fake.loadedUris.length, loadedBeforeRefresh + 1);
+
     // Native window events update title and cleanly unregister closed windows
     ctrl.onNativeWindowEventForTest('onWindowTitleChanged', {
       'appId': 'app-5173',

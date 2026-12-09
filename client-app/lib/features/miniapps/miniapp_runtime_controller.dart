@@ -682,12 +682,56 @@ class MiniAppRuntimeController extends ChangeNotifier {
     return true;
   }
 
+  Uri? _buildReauthReloadUri(RunningMiniAppInstance inst) {
+    if (inst.isNativeWindow || inst.entry.kind == MiniAppKind.url) return null;
+    final cb = _callbacks;
+    final baseRaw = (cb?.readHostHttpBase() ?? '').trim();
+    final tok = (cb?.readHostToken() ?? '').trim();
+    if (baseRaw.isEmpty || tok.isEmpty) return null;
+
+    final curRaw =
+        inst.currentUrl.isNotEmpty ? inst.currentUrl : inst.launchUri.toString();
+    final cur = Uri.tryParse(curRaw);
+    final base = Uri.tryParse(baseRaw);
+    if (cur == null || base == null || cur.host.isEmpty || base.host.isEmpty) {
+      return null;
+    }
+    final curScheme = cur.scheme.toLowerCase();
+    final baseScheme = base.scheme.toLowerCase();
+    if (curScheme != baseScheme ||
+        cur.host.toLowerCase() != base.host.toLowerCase()) {
+      return null;
+    }
+    final curPort = cur.hasPort ? cur.port : (curScheme == 'https' ? 443 : 80);
+    final basePort =
+        base.hasPort ? base.port : (baseScheme == 'https' ? 443 : 80);
+    if (curPort != basePort) return null;
+
+    final basePath = base.path.endsWith('/')
+        ? base.path.substring(0, base.path.length - 1)
+        : base.path;
+    if (!cur.path.startsWith('$basePath/api/dev-proxy/') &&
+        !cur.path.startsWith('$basePath/api/miniapps/static/')) {
+      return null;
+    }
+    if ((cur.queryParameters['vh_token'] ?? '').isNotEmpty) return null;
+
+    final nextParams = Map<String, String>.from(cur.queryParameters)
+      ..['vh_token'] = tok;
+    return cur.replace(queryParameters: nextParams);
+  }
+
   Future<void> reloadInstance(RunningMiniAppInstance inst) async {
     inst.errorMessage = null;
     inst.isRefreshing = true;
     notifyListeners();
     try {
-      await inst.web.reload();
+      final reauthUri = _buildReauthReloadUri(inst);
+      if (reauthUri != null) {
+        await inst.web.loadRequest(reauthUri);
+      } else {
+        await inst.web.reload();
+      }
     } finally {
       Future<void>.delayed(const Duration(seconds: 6), () {
         if (inst.isRefreshing) {

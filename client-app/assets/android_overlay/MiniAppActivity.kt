@@ -388,7 +388,13 @@ class MiniAppActivity : Activity() {
         hideErrorBanner()
         refreshLayout.setRefreshing(true)
         scheduleRefreshSafetyTimeout()
-        webView.reload()
+        val reauth = buildReauthReloadUrl()
+        if (reauth != null) {
+            currentPageUrl = reauth
+            webView.loadUrl(reauth)
+        } else {
+            webView.reload()
+        }
     }
 
     fun closeAndRemoveTask() {
@@ -925,6 +931,26 @@ class MiniAppActivity : Activity() {
         }
         b.encodedQuery(if (qp.isNotEmpty()) qp.toString() else null)
         return b.build().toString()
+    }
+
+    private fun buildReauthReloadUrl(): String? {
+        if (appKind == "url" || hostHttpBase.isEmpty() || hostToken.isEmpty()) return null
+        val target = currentPageUrl.ifEmpty { launchUrl }
+        if (target.isEmpty()) return null
+        val cur = try { Uri.parse(target) } catch (_: Throwable) { return null }
+        val base = try { Uri.parse(hostHttpBase) } catch (_: Throwable) { return null }
+        if (cur.scheme?.lowercase() != base.scheme?.lowercase()) return null
+        if (cur.host?.lowercase() != base.host?.lowercase()) return null
+        val curPort = if (cur.port > 0) cur.port else if (cur.scheme == "https") 443 else 80
+        val basePort = if (base.port > 0) base.port else if (base.scheme == "https") 443 else 80
+        if (curPort != basePort) return null
+        val basePath = (base.encodedPath ?: "").trimEnd('/')
+        val p = cur.path ?: ""
+        if (!p.startsWith("$basePath/api/dev-proxy/") && !p.startsWith("$basePath/api/miniapps/static/")) {
+            return null
+        }
+        if (!cur.getQueryParameter("vh_token").isNullOrEmpty()) return null
+        return cur.buildUpon().appendQueryParameter("vh_token", hostToken).build().toString()
     }
 
     private fun isTrustedBridgeUrl(rawUrl: String): Boolean {
