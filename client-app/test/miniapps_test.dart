@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vibehelper_client/features/miniapps/miniapp_models.dart';
 import 'package:vibehelper_client/features/miniapps/miniapp_runtime_controller.dart';
+import 'package:vibehelper_client/features/miniapps/miniapp_store.dart';
 import 'package:vibehelper_client/features/reader/native_chat_view.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
 import 'package:vibehelper_client/protocol/messages.dart';
@@ -421,5 +423,57 @@ void main() {
 
     ctrl.onNativeWindowEventForTest('onWindowClosed', {'appId': 'app-5173'});
     expect(ctrl.instances, isEmpty);
+  });
+
+  test('MiniAppsUpdatedMessage parses cleanly & MiniAppStore isolates per-host cache',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final parsed = parseHostMessage(jsonEncode({
+      'type': 'miniapps_updated',
+      'miniapps_dir': '/home/u/.vibehelper/miniapps',
+      'miniapps': [
+        {
+          'id': 'app-a1',
+          'name': 'Host A App',
+          'kind': 'port',
+          'port': 8899,
+          'subpath': '/',
+        },
+      ],
+    }));
+    expect(parsed, isA<MiniAppsUpdatedMessage>());
+    final msg = parsed! as MiniAppsUpdatedMessage;
+    expect(msg.miniappsDir, '/home/u/.vibehelper/miniapps');
+    expect(msg.miniapps.single['id'], 'app-a1');
+
+    final store = MiniAppStore();
+    await store.ensureLoaded(hostHttpBase: 'http://host-a:8765');
+    expect(store.state.items, isEmpty);
+
+    // Real-time push on Host A updates state & Host A cache
+    await store.applyRemoteSync(
+      msg.miniapps,
+      miniappsDir: msg.miniappsDir,
+      hostHttpBase: 'http://host-a:8765',
+    );
+    expect(store.state.items.map((e) => e.id).toList(), ['app-a1']);
+    expect(store.state.miniappsDir, '/home/u/.vibehelper/miniapps');
+
+    // Switching to Host B immediately clears Host A items and writes only to Host B cache
+    await store.switchHost('https://host-b:9443');
+    expect(store.state.items, isEmpty);
+    await store.applyRemoteSync([
+      {
+        'id': 'app-b1',
+        'name': 'Host B App',
+        'kind': 'url',
+        'url': 'https://example.org',
+      },
+    ], hostHttpBase: 'https://host-b:9443');
+    expect(store.state.items.map((e) => e.id).toList(), ['app-b1']);
+
+    // Switching back to Host A restores Host A cache cleanly without Host B leaking
+    await store.switchHost('http://host-a:8765');
+    expect(store.state.items.map((e) => e.id).toList(), ['app-a1']);
   });
 }

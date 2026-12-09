@@ -51,14 +51,44 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
   MiniAppStore() : super(const MiniAppStoreState());
 
   static const String _prefsKey = 'vh_miniapps_cache_v1';
-  bool _cacheLoaded = false;
+  String _activeHostKey = '';
+  String? _loadedHostKey;
+  int _syncSeq = 0;
 
-  Future<void> ensureLoaded() async {
-    if (_cacheLoaded) return;
-    _cacheLoaded = true;
+  static String hostKeyForBase(String? hostHttpBase) {
+    final uri = Uri.tryParse((hostHttpBase ?? '').trim());
+    if (uri == null || uri.host.isEmpty) return '';
+    final port = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+    return '${uri.host.toLowerCase()}_$port'
+        .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  }
+
+  String _prefsKeyForHost(String hostKey) =>
+      hostKey.isEmpty ? _prefsKey : 'vh_miniapps_cache_host_$hostKey';
+
+  String _resolveTargetKey(String? hostHttpBase) {
+    final key = hostKeyForBase(hostHttpBase);
+    return key.isNotEmpty ? key : _activeHostKey;
+  }
+
+  Future<void> switchHost(String? hostHttpBase) =>
+      ensureLoaded(hostHttpBase: hostHttpBase);
+
+  Future<void> ensureLoaded({String? hostHttpBase}) async {
+    final nextKey = hostKeyForBase(hostHttpBase);
+    if (nextKey != _activeHostKey) {
+      _activeHostKey = nextKey;
+      _loadedHostKey = null;
+      ++_syncSeq;
+      state = const MiniAppStoreState();
+    }
+    if (_loadedHostKey == nextKey) return;
+    _loadedHostKey = nextKey;
+    final seq = _syncSeq;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_prefsKey);
+      if (seq != _syncSeq) return;
+      final raw = prefs.getString(_prefsKeyForHost(nextKey));
       if (raw == null || raw.isEmpty) return;
       final decoded = jsonDecode(raw);
       if (decoded is List) {
@@ -67,7 +97,7 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
             .map((m) => MiniAppEntry.fromJson(Map<String, dynamic>.from(m)))
             .where((e) => e.id.isNotEmpty)
             .toList();
-        if (list.isNotEmpty && state.items.isEmpty) {
+        if (seq == _syncSeq && list.isNotEmpty && state.items.isEmpty) {
           state = state.copyWith(items: list);
         }
       }
@@ -76,14 +106,42 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
     }
   }
 
-  Future<void> _saveCache(List<MiniAppEntry> items) async {
+  Future<void> _saveCache(
+    List<MiniAppEntry> items, {
+    required String hostKey,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final encoded = jsonEncode(items.map((e) => e.toJson()).toList());
-      await prefs.setString(_prefsKey, encoded);
+      await prefs.setString(_prefsKeyForHost(hostKey), encoded);
     } catch (e) {
       debugPrint('Failed saving miniapps cache: $e');
     }
+  }
+
+  Future<void> applyRemoteSync(
+    List<Map<String, dynamic>> rawList, {
+    String? miniappsDir,
+    String? hostHttpBase,
+  }) async {
+    final targetKey = _resolveTargetKey(hostHttpBase);
+    if (targetKey != _activeHostKey) {
+      _activeHostKey = targetKey;
+      _loadedHostKey = targetKey;
+      ++_syncSeq;
+    }
+    final parsed = rawList
+        .map((m) => MiniAppEntry.fromJson(Map<String, dynamic>.from(m)))
+        .where((e) => e.id.isNotEmpty)
+        .toList();
+    state = state.copyWith(
+      items: parsed,
+      miniappsDir: (miniappsDir != null && miniappsDir.isNotEmpty)
+          ? miniappsDir
+          : state.miniappsDir,
+      clearError: true,
+    );
+    await _saveCache(parsed, hostKey: targetKey);
   }
 
   Uri? _buildUri(String hostHttpBase, String path) {
@@ -104,10 +162,12 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
     required String hostToken,
     String tlsCertSha256 = '',
   }) async {
-    await ensureLoaded();
+    await ensureLoaded(hostHttpBase: hostHttpBase);
+    final targetKey = _resolveTargetKey(hostHttpBase);
     final uri = _buildUri(hostHttpBase ?? '', '/api/miniapps');
     if (uri == null) return;
 
+    final seq = ++_syncSeq;
     state = state.copyWith(loading: true, clearError: true);
     final client = createPinnedHttpClient(
       pinnedCertSha256: tlsCertSha256,
@@ -134,15 +194,18 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
       final dir = decoded is Map
           ? ((decoded['miniapps_dir'] as String?) ?? state.miniappsDir)
           : state.miniappsDir;
+      await _saveCache(parsed, hostKey: targetKey);
+      if (seq != _syncSeq) return;
       state = state.copyWith(
         items: parsed,
         miniappsDir: dir,
         loading: false,
         clearError: true,
       );
-      await _saveCache(parsed);
     } catch (e) {
-      state = state.copyWith(loading: false, error: '获取小程序失败: $e');
+      if (seq == _syncSeq) {
+        state = state.copyWith(loading: false, error: '获取小程序失败: $e');
+      }
     } finally {
       client.close(force: true);
     }
@@ -204,7 +267,7 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
           ? MiniAppEntry.fromJson(Map<String, dynamic>.from(savedItemRaw))
           : null;
       state = state.copyWith(items: parsed, syncing: false, clearError: true);
-      await _saveCache(parsed);
+      await _saveCache(parsed, hostKey: _resolveTargetKey(hostHttpBase));
       return savedItem;
     } catch (e) {
       state = state.copyWith(syncing: false, error: '保存小程序失败: $e');
@@ -252,7 +315,7 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
               .toList()
           : state.items;
       state = state.copyWith(items: parsed, clearError: true);
-      await _saveCache(parsed);
+      await _saveCache(parsed, hostKey: _resolveTargetKey(hostHttpBase));
       final itemRaw = decoded is Map ? decoded['item'] : null;
       return itemRaw is Map
           ? MiniAppEntry.fromJson(Map<String, dynamic>.from(itemRaw))
@@ -295,7 +358,7 @@ class MiniAppStore extends StateNotifier<MiniAppStoreState> {
               .toList()
           : state.items.where((e) => e.id != appId).toList();
       state = state.copyWith(items: parsed, clearError: true);
-      await _saveCache(parsed);
+      await _saveCache(parsed, hostKey: _resolveTargetKey(hostHttpBase));
     } finally {
       client.close(force: true);
     }

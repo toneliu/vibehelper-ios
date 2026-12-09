@@ -1595,6 +1595,7 @@ ProtocolMessage? parseHostMessage(String rawJson) {
     'draft_update' => DraftUpdateMessage.fromJson(decoded),
     'pointer_feedback' => PointerFeedbackMessage.fromJson(decoded),
     'host_alert' => HostAlertMessage.fromJson(decoded),
+    'miniapps_updated' => MiniAppsUpdatedMessage.fromJson(decoded),
     _ => null,
   };
 }
@@ -1648,5 +1649,44 @@ class HostAlertMessage extends ProtocolMessage {
         'body': body,
         'value': value,
         'threshold': threshold,
+      };
+}
+
+/// Unsolicited Host push: synced mini-app catalog changed on another client.
+class MiniAppsUpdatedMessage extends ProtocolMessage {
+  const MiniAppsUpdatedMessage({
+    required this.miniapps,
+    this.miniappsDir = '',
+    super.requestId,
+    super.timestamp,
+  });
+
+  final List<Map<String, dynamic>> miniapps;
+  final String miniappsDir;
+
+  @override
+  String get type => 'miniapps_updated';
+
+  factory MiniAppsUpdatedMessage.fromJson(Map<String, dynamic> json) {
+    final raw = json['miniapps'];
+    final items = raw is List
+        ? raw
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList(growable: false)
+        : const <Map<String, dynamic>>[];
+    return MiniAppsUpdatedMessage(
+      miniapps: items,
+      miniappsDir: (json['miniapps_dir'] as String?) ?? '',
+      requestId: json['request_id'] as String?,
+      timestamp: (json['timestamp'] as num?)?.toInt(),
+    );
+  }
+
+  @override
+  Map<String, dynamic> toJson() => {
+        ...envelope(),
+        'miniapps': miniapps,
+        'miniapps_dir': miniappsDir,
       };
 }

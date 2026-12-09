@@ -213,7 +213,11 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
     unawaited(_refreshPermissions());
     unawaited(ref.read(offlineOutboxProvider.notifier).ensureLoaded());
     unawaited(ref.read(promptTemplatesProvider.notifier).ensureLoaded());
-    unawaited(ref.read(miniAppStoreProvider.notifier).ensureLoaded());
+    unawaited(
+      ref.read(miniAppStoreProvider.notifier).ensureLoaded(
+            hostHttpBase: httpBaseFromWsUrl(ref.read(settingsProvider).wsUrl),
+          ),
+    );
     _attachMiniAppBridge();
     globalOpenStaticMiniAppHandler = _openStaticPathAsMiniApp;
     _syncKeepAlive();
@@ -707,7 +711,18 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
   }
 
   void _onHostMessage(ProtocolMessage msg) {
-    if (!mounted || msg is! DraftUpdateMessage) return;
+    if (!mounted) return;
+    if (msg is MiniAppsUpdatedMessage) {
+      unawaited(
+        ref.read(miniAppStoreProvider.notifier).applyRemoteSync(
+              msg.miniapps,
+              miniappsDir: msg.miniappsDir,
+              hostHttpBase: httpBaseFromWsUrl(ref.read(settingsProvider).wsUrl),
+            ),
+      );
+      return;
+    }
+    if (msg is! DraftUpdateMessage) return;
     final wc = ref.read(windowContentProvider);
     if (wc.awaitingNewSession) return;
     final localSid = wc.selectedSessionId ?? wc.content?.activeSessionId;
@@ -2153,6 +2168,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
             ref.read(settingsProvider).overlayMode == 'island') {
           unawaited(_syncActiveOverlay());
         }
+      },
+    );
+    ref.listen<String>(
+      settingsProvider.select((s) => s.wsUrl),
+      (prev, next) {
+        if (prev == next) return;
+        unawaited(
+          ref
+              .read(miniAppStoreProvider.notifier)
+              .switchHost(httpBaseFromWsUrl(next)),
+        );
       },
     );
     ref.listen<bool?>(
