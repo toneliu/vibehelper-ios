@@ -91,8 +91,12 @@ if info_plist.exists():
     ats = plist_data.get("NSAppTransportSecurity")
     if not isinstance(ats, dict):
         ats = {}
+    # Under iOS 10+, setting NSAllowsLocalNetworking causes iOS to IGNORE
+    # NSAllowsArbitraryLoads for non-local domains (breaking DDNS/FRP HTTP in WKWebView).
+    ats.pop("NSAllowsLocalNetworking", None)
+    ats.pop("NSAllowsArbitraryLoadsInWebContent", None)
+    ats.pop("NSAllowsArbitraryLoadsForMedia", None)
     ats["NSAllowsArbitraryLoads"] = True
-    ats["NSAllowsLocalNetworking"] = True
     plist_data["NSAppTransportSecurity"] = ats
 
     with info_plist.open("wb") as f:

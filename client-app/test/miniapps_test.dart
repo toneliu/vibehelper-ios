@@ -4,12 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:vibehelper_client/core/platform_file_picker.dart';
 import 'package:vibehelper_client/features/miniapps/miniapp_models.dart';
 import 'package:vibehelper_client/features/miniapps/miniapp_runtime_controller.dart';
 import 'package:vibehelper_client/features/miniapps/miniapp_store.dart';
 import 'package:vibehelper_client/features/reader/native_chat_view.dart';
 import 'package:vibehelper_client/features/reader/window_content_controller.dart';
 import 'package:vibehelper_client/protocol/messages.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 class _FakeWebHandle implements MiniAppWebHandle {
   _FakeWebHandle(this.events);
@@ -510,5 +512,50 @@ void main() {
     expect(pinnedDraft!.pinned, isTrue);
     expect(pinnedDraft!.port, 8899);
     expect(pinnedDraft!.name, 'OmniStudio V2');
+  });
+
+  test('iOS -1022 ATS WebResourceError surfaces Native #13 update guidance', () async {
+    final ctrl = MiniAppRuntimeController(
+      webFactory: (events) => _FakeWebHandle(events),
+    );
+    const app = MiniAppEntry(
+      id: 'app-8899',
+      name: 'OmniStudio',
+      kind: MiniAppKind.port,
+      port: 8899,
+    );
+    await ctrl.openApp(app, hostHttpBase: 'http://ca2.imcia.com:8763', hostToken: 'tok');
+    final inst = ctrl.activeInstance!;
+    final fake = inst.web as _FakeWebHandle;
+    fake.events.onWebResourceError(
+      const WebResourceError(
+        errorCode: -1022,
+        description: 'The resource could not be loaded because the App Transport Security policy requires the use of a secure connection.',
+        isForMainFrame: true,
+      ),
+    );
+    expect(inst.errorMessage, contains('iOS ATS'));
+    expect(inst.errorMessage, contains('Native #13'));
+  });
+
+  testWidgets('showIosFileSourcePicker displays Photos image, media, and Files options',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => ElevatedButton(
+              onPressed: () => showIosFileSourcePicker(ctx),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('vh_ios_pick_photos_image')), findsOneWidget);
+    expect(find.byKey(const ValueKey('vh_ios_pick_photos_media')), findsOneWidget);
+    expect(find.byKey(const ValueKey('vh_ios_pick_files')), findsOneWidget);
   });
 }

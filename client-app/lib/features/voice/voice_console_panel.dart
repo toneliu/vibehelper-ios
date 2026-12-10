@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/app_settings.dart';
+import '../../core/platform_file_picker.dart';
 import '../../core/theme.dart';
 import '../connection/connection_controller.dart';
 import '../stream/webrtc_stream_controller.dart';
@@ -33,19 +33,22 @@ class _VoiceConsolePanelState extends ConsumerState<VoiceConsolePanel> {
 
   Future<void> _pickAndUploadFile() async {
     if (_uploadingFile) return;
-    final picked = await FilePicker.platform.pickFiles(
-      type: FileType.any,
+    final picked = await pickUploadFiles(
+      context,
       allowMultiple: false,
+      allowMediaOption: true,
     );
     if (picked == null || picked.files.isEmpty) return;
     final f = picked.files.first;
-    final path = f.path;
-    if (path == null || path.isEmpty) return;
+    final path = f.path ?? '';
+    final fileBytes = f.bytes;
+    if (path.isEmpty && (fileBytes == null || fileBytes.isEmpty)) return;
     setState(() => _uploadingFile = true);
     try {
       final winState = ref.read(windowControllerProvider);
       final res = await ref.read(hostActionProvider).uploadFileToDialog(
             filePath: path,
+            fileBytes: fileBytes,
             filename: f.name,
             targetWindowId: winState.selectedWindowId,
             autoPaste: true,

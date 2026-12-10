@@ -561,9 +561,11 @@ class MiniAppRuntimeController extends ChangeNotifier {
       onWebResourceError: (WebResourceError err) {
         if (err.isForMainFrame == true) {
           inst.isRefreshing = false;
-          inst.errorMessage = err.description.isNotEmpty
-              ? err.description
-              : '页面加载失败 (${err.errorCode})';
+          inst.errorMessage = err.errorCode == -1022
+              ? 'iOS ATS 安全策略拦截了 HTTP 连接，请更新重装最新版 IPA (Native #13)'
+              : (err.description.isNotEmpty
+                  ? err.description
+                  : '页面加载失败 (${err.errorCode})');
           notifyListeners();
         }
       },

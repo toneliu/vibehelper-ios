@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/pinned_http_client.dart';
+import '../../core/platform_file_picker.dart';
 import '../../core/theme.dart';
 import '../miniapps/miniapp_runtime_controller.dart';
 import '../reader/code_file_preview_sheet.dart';
@@ -755,9 +756,12 @@ class _RemoteFilesPageState extends State<RemoteFilesPage> {
     final targetDir = _cwd;
     FilePickerResult? picked;
     try {
-      picked = await FilePicker.platform.pickFiles(
+      picked = await pickUploadFiles(
+        context,
         allowMultiple: true,
         withReadStream: true,
+        allowMediaOption: true,
+        palette: widget.palette,
       );
     } catch (e) {
       _snack('无法打开文件选择器: $e');

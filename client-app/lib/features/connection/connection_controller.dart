@@ -1225,6 +1225,7 @@ class HostActionController {
   /// Upload a local image or file to the Host and paste it directly into the target dialog box.
   Future<UploadFileResult> uploadFileToDialog({
     required String filePath,
+    Uint8List? fileBytes,
     required String filename,
     String? targetWindowId,
     String? sessionId,
@@ -1270,7 +1271,9 @@ class HostActionController {
       timeout: const Duration(seconds: 10),
     );
     try {
-      final bytes = await File(filePath).readAsBytes();
+      final bytes = (fileBytes != null && fileBytes.isNotEmpty)
+          ? fileBytes
+          : await File(filePath).readAsBytes();
       final req = await httpClient.postUrl(uploadUri);
       applyAuthHeaders(req, settings.token);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/octet-stream');

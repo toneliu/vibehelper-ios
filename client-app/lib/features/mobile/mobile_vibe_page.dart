@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -11,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../core/app_settings.dart';
 import '../../core/overlay_notifier.dart';
 import '../../core/pinned_http_client.dart';
+import '../../core/platform_file_picker.dart';
 import '../../core/theme.dart';
 import '../../core/vibe_socket_client.dart';
 import '../../protocol/messages.dart';
@@ -1207,14 +1207,17 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
 
     setState(() => _showPlusMenu = false);
     try {
-      final picked = await FilePicker.platform.pickFiles(
-        type: FileType.any,
+      final picked = await pickUploadFiles(
+        context,
         allowMultiple: false,
+        allowMediaOption: true,
+        palette: VibeTheme.paletteOf(context),
       );
       if (picked == null || picked.files.isEmpty) return;
       final f = picked.files.first;
-      final path = f.path;
-      if (path == null || path.isEmpty) return;
+      final path = f.path ?? '';
+      final fileBytes = f.bytes;
+      if (path.isEmpty && (fileBytes == null || fileBytes.isEmpty)) return;
 
       setState(() => _uploadingFile = true);
       HapticFeedback.lightImpact();
@@ -1223,6 +1226,7 @@ class _MobileVibePageState extends ConsumerState<MobileVibePage>
       final targetApp = winState.selectedWindow?.app ?? '目标窗口';
       final res = await ref.read(hostActionProvider).uploadFileToDialog(
             filePath: path,
+            fileBytes: fileBytes,
             filename: f.name,
             targetWindowId: winState.selectedWindowId,
             autoPaste: true,
